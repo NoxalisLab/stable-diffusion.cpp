@@ -153,7 +153,8 @@ namespace {
 
 int main(int argc, char** argv) {
     std::string model_path, wav_path, out_dir;
-    int n_threads = 4;
+    std::string backend_name = "cpu";
+    int n_threads            = 4;
     for (int i = 1; i < argc; i++) {
         std::string arg = argv[i];
         auto next       = [&]() -> const char* {
@@ -171,6 +172,8 @@ int main(int argc, char** argv) {
             out_dir = next();
         } else if (arg == "--threads") {
             n_threads = atoi(next());
+        } else if (arg == "--backend") {
+            backend_name = next();
         } else {
             print_usage(argv[0]);
             return 1;
@@ -197,9 +200,30 @@ int main(int argc, char** argv) {
     normalize_utterance(samples);
     fprintf(stderr, "loaded %zu samples from %s\n", samples.size(), wav_path.c_str());
 
-    ggml_backend_t backend = sd_backend_cpu_init();
+    // --backend gpu exists for gate 1-C, the Metal-vs-CPU parity check: the
+    // spec caps the divergence at NRMSE <= 1e-3 per point in f16. Raw ggml
+    // device enumeration rather than SDBackendManager: the tool needs one
+    // backend once, not a cache of them.
+    ggml_backend_t backend = nullptr;
+    if (backend_name == "gpu") {
+        ggml_backend_load_all();
+        for (size_t di = 0; di < ggml_backend_dev_count(); di++) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(di);
+            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                backend = ggml_backend_dev_init(dev, nullptr);
+                fprintf(stderr, "backend: %s\n", ggml_backend_dev_name(dev));
+                break;
+            }
+        }
+        if (backend == nullptr) {
+            fprintf(stderr, "error: no GPU device (build with SD_METAL=ON?)\n");
+            return 1;
+        }
+    } else {
+        backend = sd_backend_cpu_init();
+    }
     if (backend == nullptr) {
-        fprintf(stderr, "error: failed to init CPU backend\n");
+        fprintf(stderr, "error: failed to init backend\n");
         return 1;
     }
 
