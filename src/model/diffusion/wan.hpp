@@ -33,8 +33,13 @@ namespace WAN {
         bool qk_norm                           = true;
         bool cross_attn_norm                   = true;
         float eps                              = 1e-6f;
-        int64_t flf_pos_embed_token_number     = 0;
-        int theta                              = 10000;
+        // S2V (speech-to-video) extras, from Wan2.2-S2V-14B config.json
+        int64_t audio_dim                    = 1024;
+        int64_t num_audio_token              = 4;
+        int64_t cond_dim                     = 16;
+        std::vector<int> audio_inject_layers = {0, 4, 8, 12, 16, 20, 24, 27, 30, 33, 36, 39};
+        int64_t flf_pos_embed_token_number   = 0;
+        int theta                            = 10000;
         // wan2.1 1.3B: 1536/12, wan2.1/2.2 14B: 5120/40, wan2.2 5B: 3074/24
         std::vector<int> axes_dim = {44, 42, 42};
         int64_t axes_dim_sum      = 128;
@@ -70,6 +75,10 @@ namespace WAN {
                 }
                 if (name.find("img_emb") != std::string::npos) {
                     config.model_type = "i2v";
+                }
+                // "casual" (sic) matches the Wan2.2-S2V-14B checkpoint spelling.
+                if (name.find("casual_audio_encoder") != std::string::npos) {
+                    config.model_type = "s2v";
                 }
                 if (name.find("img_emb.emb_pos") != std::string::npos) {
                     config.flf_pos_embed_token_number = 514;
@@ -525,6 +534,81 @@ namespace WAN {
         }
     };
 
+    // Weight declaration for the causal Conv1d layers inside
+    // casual_audio_encoder (MotionEncoder_tc in the reference). The forward
+    // pass (causal replicate padding + strided conv) lands with the S2V
+    // compute graph; for now only the tensor shapes matter so the loader can
+    // map the checkpoint.
+    class WanS2VCausalConv1d : public GGMLBlock {
+    protected:
+        int64_t in_channels;
+        int64_t out_channels;
+        int kernel_size;
+
+        void init_params(ggml_context* ctx, const String2TensorStorage& tensor_storage_map = {}, const std::string prefix = "") override {
+            ggml_type wtype = get_type(prefix + "weight", tensor_storage_map, GGML_TYPE_F32);
+            // torch [OC, IC, K] -> ne [K, IC, OC]
+            params["weight"] = ggml_new_tensor_3d(ctx, wtype, kernel_size, in_channels, out_channels);
+            params["bias"]   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, out_channels);
+        }
+
+    public:
+        WanS2VCausalConv1d(int64_t in_channels, int64_t out_channels, int kernel_size)
+            : in_channels(in_channels), out_channels(out_channels), kernel_size(kernel_size) {}
+    };
+
+    // casual_audio_encoder (sic): learned weighted sum over the 25 wav2vec2
+    // hidden states + MotionEncoder_tc projection 1024 -> 5120 with a local
+    // (num_token heads) and a global (AdaIN) branch.
+    class WanS2VCausalAudioEncoder : public GGMLBlock {
+    protected:
+        int64_t num_wav2vec_layers;
+        int64_t dim;
+
+        void init_params(ggml_context* ctx, const String2TensorStorage& tensor_storage_map = {}, const std::string prefix = "") override {
+            ggml_type wtype = get_type(prefix + "weights", tensor_storage_map, GGML_TYPE_F32);
+            // torch [1, 25, 1, 1] -> ne [1, 1, 25, 1]
+            params["weights"] = ggml_new_tensor_4d(ctx, wtype, 1, 1, num_wav2vec_layers, 1);
+            ggml_type ptype   = get_type(prefix + "encoder.padding_tokens", tensor_storage_map, GGML_TYPE_F32);
+            // torch [1, 1, 1, dim] -> ne [dim, 1, 1, 1]
+            params["encoder.padding_tokens"] = ggml_new_tensor_1d(ctx, ptype, dim);
+        }
+
+    public:
+        WanS2VCausalAudioEncoder(int64_t audio_dim,
+                                 int64_t dim,
+                                 int64_t num_token,
+                                 int64_t num_wav2vec_layers = 25)
+            : num_wav2vec_layers(num_wav2vec_layers), dim(dim) {
+            blocks["encoder.conv1_local.conv"]  = std::shared_ptr<GGMLBlock>(new WanS2VCausalConv1d(audio_dim, dim / 4 * num_token, 3));
+            blocks["encoder.conv1_global.conv"] = std::shared_ptr<GGMLBlock>(new WanS2VCausalConv1d(audio_dim, dim / 4, 3));
+            blocks["encoder.conv2.conv"]        = std::shared_ptr<GGMLBlock>(new WanS2VCausalConv1d(dim / 4, dim / 2, 3));
+            blocks["encoder.conv3.conv"]        = std::shared_ptr<GGMLBlock>(new WanS2VCausalConv1d(dim / 2, dim, 3));
+            blocks["encoder.final_linear"]      = std::shared_ptr<GGMLBlock>(new Linear(dim, dim));
+        }
+    };
+
+    // AudioInjector_WAN: one standard Wan cross-attention (audio tokens as
+    // context) plus one AdaLayerNorm linear per injected layer. The layer ->
+    // injector index mapping comes from config.audio_inject_layers.
+    class WanS2VAudioInjector : public GGMLBlock {
+    public:
+        WanS2VAudioInjector(int64_t num_injectors,
+                            int64_t dim,
+                            int64_t num_heads,
+                            bool enable_adain = true,
+                            bool qk_norm      = true,
+                            float eps         = 1e-6) {
+            for (int64_t i = 0; i < num_injectors; i++) {
+                blocks["injector." + std::to_string(i)] = std::shared_ptr<GGMLBlock>(new WanT2VCrossAttention(dim, num_heads, qk_norm, eps));
+                if (enable_adain) {
+                    // diffusers AdaLayerNorm: SiLU -> Linear(dim -> 2*dim), norm has no affine params
+                    blocks["injector_adain_layers." + std::to_string(i) + ".linear"] = std::shared_ptr<GGMLBlock>(new Linear(dim, dim * 2));
+                }
+            }
+        }
+    };
+
     class Wan : public GGMLBlock {
     protected:
         WanConfig config;
@@ -549,9 +633,10 @@ namespace WAN {
             // time_projection.0 is nn.SiLU()
             blocks["time_projection.1"] = std::shared_ptr<GGMLBlock>(new Linear(config.dim, config.dim * 6));
 
-            // blocks
+            // blocks (S2V keeps the standard t2v text cross-attention)
+            bool t2v_cross_attn = config.model_type == "t2v" || config.model_type == "s2v";
             for (int i = 0; i < config.num_layers; i++) {
-                auto block                            = std::shared_ptr<GGMLBlock>(new WanAttentionBlock(config.model_type == "t2v",
+                auto block                            = std::shared_ptr<GGMLBlock>(new WanAttentionBlock(t2v_cross_attn,
                                                                                                          config.dim,
                                                                                                          config.ffn_dim,
                                                                                                          config.num_heads,
@@ -567,6 +652,27 @@ namespace WAN {
             // img_emb
             if (config.model_type == "i2v") {
                 blocks["img_emb"] = std::shared_ptr<GGMLBlock>(new MLPProj(1280, config.dim, config.flf_pos_embed_token_number));
+            }
+
+            // s2v extras (Wan2.2-S2V-14B)
+            if (config.model_type == "s2v") {
+                blocks["casual_audio_encoder"] = std::shared_ptr<GGMLBlock>(new WanS2VCausalAudioEncoder(config.audio_dim,
+                                                                                                         config.dim,
+                                                                                                         config.num_audio_token));
+                blocks["audio_injector"]       = std::shared_ptr<GGMLBlock>(new WanS2VAudioInjector((int64_t)config.audio_inject_layers.size(),
+                                                                                                    config.dim,
+                                                                                                    config.num_heads,
+                                                                                                    true,
+                                                                                                    config.qk_norm,
+                                                                                                    config.eps));
+                // FramePack motion tokenizers: finest to coarsest reference frames
+                blocks["frame_packer.proj"]    = std::shared_ptr<GGMLBlock>(new Conv3d(16, config.dim, {1, 2, 2}, {1, 2, 2}));
+                blocks["frame_packer.proj_2x"] = std::shared_ptr<GGMLBlock>(new Conv3d(16, config.dim, {2, 4, 4}, {2, 4, 4}));
+                blocks["frame_packer.proj_4x"] = std::shared_ptr<GGMLBlock>(new Conv3d(16, config.dim, {4, 8, 8}, {4, 8, 8}));
+                // pose conditioning patch embedding (added to patch_embedding output)
+                blocks["cond_encoder"] = std::shared_ptr<GGMLBlock>(new Conv3d(config.cond_dim, config.dim, config.patch_size, config.patch_size));
+                // token role embedding: 0 = noised video, 1 = reference, 2 = motion
+                blocks["trainable_cond_mask"] = std::shared_ptr<GGMLBlock>(new Embedding(3, config.dim));
             }
 
             // vace
@@ -848,6 +954,9 @@ namespace WAN {
                         }
                         config.in_dim = 16;
                     }
+                } else if (config.model_type == "s2v") {
+                    desc          = "Wan2.2-S2V-14B";
+                    config.in_dim = 16;
                 } else {
                     config.in_dim = 36;
                     if (config.flf_pos_embed_token_number > 0) {

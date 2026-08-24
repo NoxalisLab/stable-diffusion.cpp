@@ -458,6 +458,7 @@ SDVersion ModelLoader::get_sd_version() {
     bool is_flux2                    = false;
     bool has_single_block_47         = false;
     bool is_wan                      = false;
+    bool has_s2v_audio_encoder       = false;
     int64_t patch_embedding_channels = 0;
     bool has_img_emb                 = false;
     bool has_middle_block_1          = false;
@@ -544,6 +545,10 @@ SDVersion ModelLoader::get_sd_version() {
         if (tensor_storage.name.find("model.diffusion_model.blocks.0.cross_attn.norm_k.weight") != std::string::npos) {
             is_wan = true;
         }
+        // "casual" (sic) is the exact spelling in the Wan2.2-S2V-14B checkpoint.
+        if (tensor_storage.name.find("model.diffusion_model.casual_audio_encoder.") != std::string::npos) {
+            has_s2v_audio_encoder = true;
+        }
         if (tensor_storage.name.find("model.diffusion_model.patch_embedder.weight") != std::string::npos) {
             return VERSION_LINGBOT_VIDEO;
         }
@@ -607,6 +612,11 @@ SDVersion ModelLoader::get_sd_version() {
     }
     if (is_wan) {
         LOG_DEBUG("patch_embedding_channels %d", patch_embedding_channels);
+        // S2V-14B shares patch_embedding_channels (327680) with T2V-14B, so it
+        // must be fingerprinted by its audio tensors before the channel checks.
+        if (has_s2v_audio_encoder) {
+            return VERSION_WAN2_2_S2V;
+        }
         if (patch_embedding_channels == 184320 && !has_img_emb) {
             return VERSION_WAN2_2_I2V;
         }
