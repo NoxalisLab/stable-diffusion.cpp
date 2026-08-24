@@ -27,8 +27,8 @@ namespace Wav2Vec2 {
 
         // Feature extractor: 7 valid (padding 0) conv layers, conv_bias=true.
         // Cumulative stride 320, receptive field 400 samples: 16 kHz -> ~50 Hz.
-        int64_t conv_dim                     = 512;
-        static constexpr int num_conv_layers = 7;
+        int64_t conv_dim                             = 512;
+        static constexpr int num_conv_layers         = 7;
         std::array<int, num_conv_layers> conv_kernel = {10, 3, 3, 3, 3, 2, 2};
         std::array<int, num_conv_layers> conv_stride = {5, 2, 2, 2, 2, 2, 2};
 
@@ -37,6 +37,17 @@ namespace Wav2Vec2 {
         // weight_norm is fused into a single kernel tensor at GGUF conversion.
         int pos_conv_kernel = 128;
         int pos_conv_groups = 16;
+
+        // Smallest input for which every conv layer still outputs >= 1 frame
+        // (the receptive field, 400 samples = 25 ms). Below it the graph would
+        // reach a zero-length im2col and abort inside ggml.
+        int64_t min_input_samples() const {
+            int64_t n = 1;
+            for (int i = num_conv_layers - 1; i >= 0; i--) {
+                n = (n - 1) * conv_stride[i] + conv_kernel[i];
+            }
+            return n;
+        }
 
         // The S2V DiT consumes ALL hidden states: post-pos_conv embedding +
         // block outputs 0..22 + final LayerNorm output.
@@ -57,7 +68,7 @@ namespace Wav2Vec2 {
                                                         int stride,
                                                         int padding) {
         auto im2col = ggml_im2col(ctx, w, x, stride, 0, padding, 0, 1, 0, false, GGML_TYPE_F32);  // ne [IC*K, OL, N]
-        int64_t R   = im2col->ne[0];        // reduction length, IC*K
+        int64_t R   = im2col->ne[0];                                                              // reduction length, IC*K
         int64_t M   = im2col->ne[2] * im2col->ne[1];
         auto lhs    = ggml_reshape_2d(ctx, im2col, R, M);
         auto rhs    = ggml_reshape_2d(ctx, w, R, w->ne[2]);
@@ -68,11 +79,11 @@ namespace Wav2Vec2 {
             result = ggml_mul_mat(ctx, lhs, rhs);
         } else {
             for (int64_t r0 = 0; r0 < R; r0 += chunk) {
-                int64_t r1   = std::min(R, r0 + chunk);
-                auto part    = ggml_mul_mat(ctx,
-                                            ggml_ext_slice(ctx, lhs, 0, r0, r1),
-                                            ggml_ext_slice(ctx, rhs, 0, r0, r1));
-                result       = (result == nullptr) ? part : ggml_add(ctx, result, part);
+                int64_t r1 = std::min(R, r0 + chunk);
+                auto part  = ggml_mul_mat(ctx,
+                                          ggml_ext_slice(ctx, lhs, 0, r0, r1),
+                                          ggml_ext_slice(ctx, rhs, 0, r0, r1));
+                result     = (result == nullptr) ? part : ggml_add(ctx, result, part);
             }
         }
         return ggml_reshape_3d(ctx, result, im2col->ne[1], w->ne[2], im2col->ne[2]);  // ne [OL, OC, N]
@@ -116,7 +127,7 @@ namespace Wav2Vec2 {
             if (w->type != GGML_TYPE_F32) {
                 w = ggml_cast(ctx->ggml_ctx, w, GGML_TYPE_F32);
             }
-            x = ggml_ext_conv_1d_f32(ctx->ggml_ctx, w, x, stride, padding);
+            x      = ggml_ext_conv_1d_f32(ctx->ggml_ctx, w, x, stride, padding);
             auto b = ggml_reshape_3d(ctx->ggml_ctx, params["bias"], 1, out_channels, 1);
             return ggml_add(ctx->ggml_ctx, x, b);
         }
@@ -222,16 +233,16 @@ namespace Wav2Vec2 {
 
         // x: ne [T, 1024, N] (conv layout) -> ne [T, 1024, N].
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) {
-            auto w                = params["conv.weight"];
+            auto w = params["conv.weight"];
             // Same f32-compute rule as Conv1d::forward: pos_conv is the only source
             // of positional information (spec §5) and its 8192-long reductions are
             // the worst case for the stock f16 conv path.
             if (w->type != GGML_TYPE_F32) {
                 w = ggml_cast(ctx->ggml_ctx, w, GGML_TYPE_F32);
             }
-            int64_t T             = x->ne[0];
-            int64_t group_ch      = channels / groups;
-            ggml_tensor* out      = nullptr;
+            int64_t T        = x->ne[0];
+            int64_t group_ch = channels / groups;
+            ggml_tensor* out = nullptr;
             for (int g = 0; g < groups; g++) {
                 auto xg = ggml_ext_slice(ctx->ggml_ctx, x, 1, g * group_ch, (g + 1) * group_ch);
                 auto wg = ggml_ext_slice(ctx->ggml_ctx, w, 2, g * group_ch, (g + 1) * group_ch);
@@ -252,12 +263,12 @@ namespace Wav2Vec2 {
     // Bidirectional MHA, 16 heads x 64, q/k/v/out with bias, no RoPE, no mask.
     struct EncoderLayer : public GGMLBlock {
         EncoderLayer(const Wav2Vec2Config& config) {
-            blocks["attention"]        = std::make_shared<MultiheadAttention>(config.hidden_size,
-                                                                              config.num_attention_heads,
-                                                                              true,    // qkv_proj_bias
-                                                                              true);   // out_proj_bias
-            blocks["layer_norm"]       = std::make_shared<LayerNorm>(config.hidden_size, config.layer_norm_eps);
-            blocks["final_layer_norm"] = std::make_shared<LayerNorm>(config.hidden_size, config.layer_norm_eps);
+            blocks["attention"]                       = std::make_shared<MultiheadAttention>(config.hidden_size,
+                                                                                             config.num_attention_heads,
+                                                                                             true,   // qkv_proj_bias
+                                                                                             true);  // out_proj_bias
+            blocks["layer_norm"]                      = std::make_shared<LayerNorm>(config.hidden_size, config.layer_norm_eps);
+            blocks["final_layer_norm"]                = std::make_shared<LayerNorm>(config.hidden_size, config.layer_norm_eps);
             blocks["feed_forward.intermediate_dense"] = std::make_shared<Linear>(config.hidden_size, config.intermediate_size, true);
             blocks["feed_forward.output_dense"]       = std::make_shared<Linear>(config.intermediate_size, config.hidden_size, true);
         }
@@ -330,9 +341,9 @@ namespace Wav2Vec2 {
                 return std::string(buf);
             };
 
-            auto x = extractor->forward(ctx, waveform, observer);                            // [T, 512, N]
+            auto x = extractor->forward(ctx, waveform, observer);                               // [T, 512, N]
             x      = ggml_ext_cont(ctx->ggml_ctx, ggml_permute(ctx->ggml_ctx, x, 1, 0, 2, 3));  // [512, T, N]
-            x      = projection->forward(ctx, x);                                            // [1024, T, N]
+            x      = projection->forward(ctx, x);                                               // [1024, T, N]
             observe("feature_projection", x);
 
             auto pos_in  = ggml_ext_cont(ctx->ggml_ctx, ggml_permute(ctx->ggml_ctx, x, 1, 0, 2, 3));  // [T, 1024, N]
@@ -403,6 +414,13 @@ namespace Wav2Vec2 {
                                  const sd::Tensor<float>& waveform,
                                  bool capture_control_points = false) {
             control_points.clear();
+            if (waveform.numel() < config.min_input_samples()) {
+                LOG_ERROR("wav2vec2 input too short: %lld samples, need >= %lld (%.0f ms at 16 kHz)",
+                          (long long)waveform.numel(),
+                          (long long)config.min_input_samples(),
+                          1000.0 * config.min_input_samples() / input_sample_rate());
+                return {};
+            }
             auto get_graph = [&]() -> ggml_cgraph* {
                 auto runner_ctx = get_context();
                 auto input      = make_input(waveform);  // ne [T, 1, 1]
