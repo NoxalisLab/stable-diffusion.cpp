@@ -108,11 +108,15 @@ namespace Wav2Vec2 {
         // x: ne [L, IC, N] -> ne [OL, OC, N]
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
             auto w = params["weight"];
-            if (w->type == GGML_TYPE_F32) {
-                x = ggml_ext_conv_1d_f32(ctx->ggml_ctx, w, x, stride, padding);
-            } else {
-                x = ggml_conv_1d(ctx->ggml_ctx, w, x, stride, padding, 1);
+            // Conv weights are *stored* f16 in the production GGUF (spec §5) but the
+            // conv must *compute* in f32: the stock ggml_conv_1d path (f16 im2col +
+            // f16-accumulated dots) costs ~5e-3 NRMSE at the root of the pipeline,
+            // over the 2e-3 level-B per-point budget (spec §6). Cast and reuse the
+            // f32 im2col path; the extractor is ~4.2 M params, the cast is free.
+            if (w->type != GGML_TYPE_F32) {
+                w = ggml_cast(ctx->ggml_ctx, w, GGML_TYPE_F32);
             }
+            x = ggml_ext_conv_1d_f32(ctx->ggml_ctx, w, x, stride, padding);
             auto b = ggml_reshape_3d(ctx->ggml_ctx, params["bias"], 1, out_channels, 1);
             return ggml_add(ctx->ggml_ctx, x, b);
         }
@@ -219,19 +223,20 @@ namespace Wav2Vec2 {
         // x: ne [T, 1024, N] (conv layout) -> ne [T, 1024, N].
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) {
             auto w                = params["conv.weight"];
+            // Same f32-compute rule as Conv1d::forward: pos_conv is the only source
+            // of positional information (spec §5) and its 8192-long reductions are
+            // the worst case for the stock f16 conv path.
+            if (w->type != GGML_TYPE_F32) {
+                w = ggml_cast(ctx->ggml_ctx, w, GGML_TYPE_F32);
+            }
             int64_t T             = x->ne[0];
             int64_t group_ch      = channels / groups;
             ggml_tensor* out      = nullptr;
             for (int g = 0; g < groups; g++) {
                 auto xg = ggml_ext_slice(ctx->ggml_ctx, x, 1, g * group_ch, (g + 1) * group_ch);
                 auto wg = ggml_ext_slice(ctx->ggml_ctx, w, 2, g * group_ch, (g + 1) * group_ch);
-                ggml_tensor* yg;
-                if (w->type == GGML_TYPE_F32) {
-                    yg = ggml_ext_conv_1d_f32(ctx->ggml_ctx, wg, xg, 1, kernel_size / 2);
-                } else {
-                    yg = ggml_conv_1d(ctx->ggml_ctx, wg, xg, 1, kernel_size / 2, 1);
-                }
-                out = (out == nullptr) ? yg : ggml_concat(ctx->ggml_ctx, out, yg, 1);
+                auto yg = ggml_ext_conv_1d_f32(ctx->ggml_ctx, wg, xg, 1, kernel_size / 2);
+                out     = (out == nullptr) ? yg : ggml_concat(ctx->ggml_ctx, out, yg, 1);
             }
             // SamePad: even kernel + p=64 yields T+1 frames, drop the last one.
             out    = ggml_ext_slice(ctx->ggml_ctx, out, 0, 0, T);
