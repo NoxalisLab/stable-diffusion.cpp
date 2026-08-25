@@ -7414,6 +7414,25 @@ SD_API bool generate_video(sd_ctx_t* sd_ctx,
         free_sd_audio(generated_audio);
         return false;
     }
+    if (sd_ctx->sd->version == VERSION_WAN2_2_S2V &&
+        sd_vid_gen_params->ref_audios_count == 1 &&
+        sd_vid_gen_params->ref_audios[0].data != nullptr) {
+        // pass the driving audio through so the muxed video has its soundtrack
+        const sd_audio_t& src = sd_vid_gen_params->ref_audios[0];
+        sd_audio_t* copy      = (sd_audio_t*)malloc(sizeof(sd_audio_t));
+        if (copy != nullptr) {
+            *copy               = src;
+            size_t sample_bytes = static_cast<size_t>(src.sample_count) * src.channels * sizeof(float);
+            copy->data          = (float*)malloc(sample_bytes);
+            if (copy->data != nullptr) {
+                memcpy(copy->data, src.data, sample_bytes);
+                generated_audio = copy;
+            } else {
+                free(copy);
+            }
+        }
+    }
+
     int64_t drop_head_frames = 0;
     if (sd_ctx->sd->version == VERSION_WAN2_2_S2V && !latents.ref_latents.empty()) {
         // verification stats of the pre-VAE latent (informative gate)
