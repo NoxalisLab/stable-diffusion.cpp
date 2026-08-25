@@ -9,6 +9,7 @@
 // Inputs are the .npy dumps of every tensor argument of the reference
 // noise_model.forward at step 0 (names = the Python parameter names).
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -152,18 +153,76 @@ namespace {
     void print_usage(const char* argv0) {
         fprintf(stderr,
                 "usage: %s --model <wan-s2v.gguf> --inputs <dir with .npy> --out <dir> "
-                "[--threads N] [--with-motion]\n",
+                "[--threads N] [--with-motion] [--backend cpu|gpu]\n",
                 argv0);
+    }
+
+    // --nan-check: per-node eval callback that reports the first op producing
+    // a non-finite value (and the finiteness of its sources), then stops.
+    bool tensor_all_finite(ggml_tensor* t) {
+        if (t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_F16) {
+            return true;
+        }
+        size_t bytes = ggml_nbytes(t);
+        std::vector<uint8_t> buf(bytes);
+        ggml_backend_tensor_get(t, buf.data(), 0, bytes);
+        size_t n = ggml_nelements(t);
+        if (t->type == GGML_TYPE_F32) {
+            const float* v = reinterpret_cast<const float*>(buf.data());
+            for (size_t i = 0; i < n; i++) {
+                if (!std::isfinite(v[i])) {
+                    return false;
+                }
+            }
+        } else {
+            const ggml_fp16_t* v = reinterpret_cast<const ggml_fp16_t*>(buf.data());
+            for (size_t i = 0; i < n; i++) {
+                if (!std::isfinite(ggml_fp16_to_fp32(v[i]))) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    bool nan_check_cb(ggml_tensor* t, bool ask, void* /*user_data*/) {
+        if (ask) {
+            return true;
+        }
+        if (tensor_all_finite(t)) {
+            return true;
+        }
+        fprintf(stderr,
+                "NANCHECK: first non-finite node: op=%s name='%s' type=%s ne=[%lld,%lld,%lld,%lld]\n",
+                ggml_op_desc(t),
+                t->name,
+                ggml_type_name(t->type),
+                (long long)t->ne[0], (long long)t->ne[1], (long long)t->ne[2], (long long)t->ne[3]);
+        for (int i = 0; i < GGML_MAX_SRC && t->src[i] != nullptr; i++) {
+            ggml_tensor* s = t->src[i];
+            fprintf(stderr,
+                    "NANCHECK:   src[%d]: op=%s name='%s' type=%s ne=[%lld,%lld,%lld,%lld] cont=%d finite=%d\n",
+                    i,
+                    ggml_op_desc(s),
+                    s->name,
+                    ggml_type_name(s->type),
+                    (long long)s->ne[0], (long long)s->ne[1], (long long)s->ne[2], (long long)s->ne[3],
+                    ggml_is_contiguous(s) ? 1 : 0,
+                    tensor_all_finite(s) ? 1 : 0);
+        }
+        return false;  // stop the graph walk at the first offender
     }
 
 }  // namespace
 
 int main(int argc, char** argv) {
     std::string model_path, inputs_dir, out_dir;
-    int n_threads    = 8;
-    bool with_motion = false;
-    bool all_blocks  = false;
-    bool force_f32   = false;
+    std::string backend_name = "cpu";
+    int n_threads            = 8;
+    bool with_motion         = false;
+    bool all_blocks          = false;
+    bool force_f32           = false;
+    bool nan_check           = false;
     for (int i = 1; i < argc; i++) {
         std::string arg = argv[i];
         auto next       = [&]() -> const char* {
@@ -187,6 +246,10 @@ int main(int argc, char** argv) {
             all_blocks = true;
         } else if (arg == "--f32") {
             force_f32 = true;
+        } else if (arg == "--backend") {
+            backend_name = next();
+        } else if (arg == "--nan-check") {
+            nan_check = true;
         } else {
             print_usage(argv[0]);
             return 1;
@@ -224,9 +287,26 @@ int main(int argc, char** argv) {
     fprintf(stderr, "inputs loaded: x %s, audio %s, timestep %.1f\n",
             shape_json(x).c_str(), shape_json(audio).c_str(), timestep);
 
-    ggml_backend_t backend = sd_backend_cpu_init();
+    // --backend gpu mirrors wav2vec2-test: the Metal-vs-CPU parity check.
+    ggml_backend_t backend = nullptr;
+    if (backend_name == "gpu") {
+        ggml_backend_load_all();
+        for (size_t di = 0; di < ggml_backend_dev_count(); di++) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(di);
+            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                backend = ggml_backend_dev_init(dev, nullptr);
+                break;
+            }
+        }
+        if (backend == nullptr) {
+            fprintf(stderr, "error: no GPU backend available\n");
+            return 1;
+        }
+    } else {
+        backend = sd_backend_cpu_init();
+    }
     if (backend == nullptr) {
-        fprintf(stderr, "error: failed to init CPU backend\n");
+        fprintf(stderr, "error: failed to init backend\n");
         return 1;
     }
 
@@ -259,6 +339,10 @@ int main(int argc, char** argv) {
         return 1;
     }
     fprintf(stderr, "model loaded (%s)\n", runner->get_desc().c_str());
+
+    if (nan_check) {
+        sd_set_backend_eval_callback(nan_check_cb, nullptr);
+    }
 
     std::vector<int> capture_blocks = {0, 1, 20, 39};
     if (all_blocks) {

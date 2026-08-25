@@ -753,9 +753,21 @@ namespace WAN {
             }
             w         = ggml_silu(gg, w);
             auto wsum = ggml_sum(gg, w);
+            if (observer) {
+                observer("audio_in", x);
+            }
             x         = ggml_mul(gg, x, w);                                 // [T, audio_dim, num_layers]
+            if (observer) {
+                observer("audio_mul", x);
+            }
             x         = ggml_ext_cont(gg, ggml_permute(gg, x, 1, 2, 0, 3));  // [num_layers, T, audio_dim]
+            if (observer) {
+                observer("audio_perm", x);
+            }
             x         = ggml_sum_rows(gg, x);                                // [1, T, audio_dim]
+            if (observer) {
+                observer("audio_sumrows", x);
+            }
             x         = ggml_div(gg, x, wsum);
             x         = ggml_reshape_3d(gg, x, x->ne[1], x->ne[2], 1);  // [T, audio_dim, 1]
 
@@ -1220,8 +1232,11 @@ namespace WAN {
             auto cond_mask         = std::dynamic_pointer_cast<Embedding>(blocks["trainable_cond_mask"]);
 
             // audio: prefix the first column repeated for the motion frames,
-            // encode, then keep only the frames of the denoised clip
-            auto first_col = ggml_ext_slice(gg, audio_input, 0, 0, 1);
+            // encode, then keep only the frames of the denoised clip.
+            // The slice view must be made contiguous: the Metal repeat kernel
+            // reads the source as if densely packed and returns garbage/NaN on
+            // the strided view (CPU handles it; caught at render size T=17).
+            auto first_col = ggml_ext_cont(gg, ggml_ext_slice(gg, audio_input, 0, 0, 1));
             auto prefix    = ggml_repeat_4d(gg, first_col, motion_frames_pix, audio_input->ne[1], audio_input->ne[2], audio_input->ne[3]);
             auto audio     = ggml_concat(gg, prefix, audio_input, 0);
             auto audio_res = audio_encoder->forward(ctx, audio, observer);
@@ -1616,6 +1631,10 @@ namespace WAN {
                     wanted.push_back("merged_audio_emb");
                     wanted.push_back("audio_emb_global");
                     wanted.push_back("audio_weighted");
+                    wanted.push_back("audio_in");
+                    wanted.push_back("audio_mul");
+                    wanted.push_back("audio_perm");
+                    wanted.push_back("audio_sumrows");
                     wanted.push_back("audio_conv1_local_raw");
                     wanted.push_back("audio_local_stage3");
                     observer = [this, &runner_ctx, wanted](const std::string& name, ggml_tensor* t) {
