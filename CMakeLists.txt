@@ -317,6 +317,31 @@ if (NOT SD_USE_SYSTEM_GGML)
 endif()
 
 # deps
+# The vendored ggml needs a Metal fix that upstream does not have yet: several
+# kernels (mul_mm dst batch offset, the cpy family flat index) computed element
+# offsets in int32 and overflow once a tensor holds more than 2^31 elements
+# (e.g. the [7500,7500,40] S2V attention scores at render size), causing OOB
+# writes that corrupt neighboring buffers (GPU page faults / all-inf output).
+# The submodule stays pinned on upstream; the fix is carried as a patch and
+# applied at configure time, idempotently.
+if (NOT SD_USE_SYSTEM_GGML)
+    execute_process(
+        COMMAND git -C ${CMAKE_CURRENT_SOURCE_DIR}/ggml apply --reverse --check
+                ${CMAKE_CURRENT_SOURCE_DIR}/patches/ggml-metal-64bit-offsets.patch
+        RESULT_VARIABLE SD_GGML_PATCH_APPLIED
+        OUTPUT_QUIET ERROR_QUIET)
+    if (NOT SD_GGML_PATCH_APPLIED EQUAL 0)
+        execute_process(
+            COMMAND git -C ${CMAKE_CURRENT_SOURCE_DIR}/ggml apply
+                    ${CMAKE_CURRENT_SOURCE_DIR}/patches/ggml-metal-64bit-offsets.patch
+            RESULT_VARIABLE SD_GGML_PATCH_RESULT)
+        if (NOT SD_GGML_PATCH_RESULT EQUAL 0)
+            message(FATAL_ERROR "failed to apply patches/ggml-metal-64bit-offsets.patch to ggml/")
+        endif()
+        message(STATUS "applied patches/ggml-metal-64bit-offsets.patch to ggml/")
+    endif()
+endif()
+
 # Only add ggml if it hasn't been added yet
 if (NOT TARGET ggml)
     if (SD_USE_SYSTEM_GGML)
