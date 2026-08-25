@@ -2844,11 +2844,13 @@ protected:
 
         ggml_status status;
         if (sched != nullptr) {
-            if (sd_get_backend_eval_callback() != nullptr && !multi_device_eval_callback_warned) {
-                LOG_WARN("%s: eval callback is not supported with the backend scheduler; ignoring",
-                         get_desc().c_str());
-                multi_device_eval_callback_warned = true;
-            }
+            // Route the eval callback through the scheduler: the signatures of
+            // sd_graph_eval_callback_t and ggml_backend_sched_eval_callback
+            // are identical, and the sched chunks each split per callback
+            // "ask" exactly like sd_backend_graph_compute_with_eval_callback.
+            ggml_backend_sched_set_eval_callback(sched,
+                                                 sd_get_backend_eval_callback(),
+                                                 sd_get_backend_eval_callback_data());
             status = ggml_backend_sched_graph_compute(sched, gf);
             if (status == GGML_STATUS_SUCCESS) {
                 ggml_backend_sched_synchronize(sched);

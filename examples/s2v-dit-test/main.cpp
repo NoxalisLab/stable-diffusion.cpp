@@ -253,13 +253,41 @@ namespace {
         return true;
     }
 
+    // Chunked bisection of the whole-graph Metal failure: nodes are submitted
+    // to the backend in chunks of --nan-stride nodes (1 = classic per-node
+    // check); an optional --nan-focus A,B,S window is instead chunked with
+    // stride S. A chunk that fails its endpoint scan names the co-submitted
+    // node range that miscomputes.
+    int64_t g_node_idx     = 0;   // index of the next node the callback is asked about
+    int64_t g_check_idx    = -1;  // index of the node behind the last accepted check
+    int64_t g_last_ok_check = -1; // last check that scanned finite
+    int64_t g_stride       = 1;
+    int64_t g_focus_a      = -1;
+    int64_t g_focus_b      = -1;
+    int64_t g_focus_stride = 1;
+
     bool nan_check_cb(ggml_tensor* t, bool ask, void* /*user_data*/) {
         if (ask) {
-            return true;
+            int64_t i    = g_node_idx++;
+            bool in_focus = g_focus_a >= 0 && i >= g_focus_a && i < g_focus_b;
+            int64_t stride = in_focus ? g_focus_stride : g_stride;
+            bool need     = ((i - g_check_idx) >= stride) ||
+                        (g_focus_a >= 0 && (i + 1 == g_focus_a || i + 1 == g_focus_b));
+            if (need) {
+                g_check_idx = i;
+            }
+            return need;
         }
         if (tensor_all_finite(t)) {
+            g_last_ok_check = g_check_idx;
+            if (g_stride > 1 || g_focus_a >= 0) {
+                fprintf(stderr, "NANCHECK: ok    node %-5lld op=%s name='%s'\n",
+                        (long long)g_check_idx, ggml_op_desc(t), t->name);
+            }
             return true;
         }
+        fprintf(stderr, "NANCHECK: first non-finite check at node %lld (previous clean check: node %lld)\n",
+                (long long)g_check_idx, (long long)g_last_ok_check);
         fprintf(stderr,
                 "NANCHECK: first non-finite node: op=%s name='%s' type=%s ne=[%lld,%lld,%lld,%lld]\n",
                 ggml_op_desc(t),
@@ -279,6 +307,91 @@ namespace {
                     tensor_all_finite(s) ? 1 : 0);
         }
         return false;  // stop the graph walk at the first offender
+    }
+
+    // --cpy-offset-test: standalone Metal diagnostic (no model needed).
+    // Places a q8_0 5120x5120 tensor and its f32 cast destination after a
+    // filler tensor inside one Metal buffer, runs the in-graph dequant
+    // (ggml_cpy q8_0 -> f32, the WanLinear high_prec cast) and compares
+    // against the CPU dequant. Exercises tensor offsets > 4 GiB.
+    int run_cpy_offset_test(double filler_gb) {
+        ggml_backend_load_all();
+        ggml_backend_t metal = nullptr;
+        for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                metal = ggml_backend_dev_init(dev, nullptr);
+                break;
+            }
+        }
+        if (metal == nullptr) {
+            fprintf(stderr, "no GPU backend\n");
+            return 1;
+        }
+        const int64_t d      = 5120;
+        int64_t filler_elems = (int64_t)(filler_gb * 1e9 / 4.0);
+
+        ggml_init_params ip = {ggml_tensor_overhead() * 8, nullptr, true};
+        ggml_context* ctx   = ggml_init(ip);
+        ggml_tensor* filler = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, filler_elems);
+        ggml_tensor* w      = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, d, d);
+        ggml_tensor* dst    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d, d);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, metal);
+        if (buf == nullptr) {
+            fprintf(stderr, "alloc failed at filler %.1f GB\n", filler_gb);
+            return 1;
+        }
+        printf("buffer %.2f GB, w offset %.3f GB, dst offset %.3f GB\n",
+               ggml_backend_buffer_get_size(buf) / 1e9,
+               (double)((char*)w->data - (char*)filler->data) / 1e9,
+               (double)((char*)dst->data - (char*)filler->data) / 1e9);
+
+        std::vector<float> ref(d * d);
+        std::mt19937 rng(42);
+        std::uniform_real_distribution<float> dist(-1.f, 1.f);
+        for (auto& v : ref) {
+            v = dist(rng);
+        }
+        std::vector<uint8_t> q(ggml_nbytes(w));
+        ggml_quantize_chunk(GGML_TYPE_Q8_0, ref.data(), q.data(), 0, d, d, nullptr);
+        ggml_backend_tensor_set(w, q.data(), 0, q.size());
+        std::vector<float> expected(d * d);
+        ggml_get_type_traits(GGML_TYPE_Q8_0)->to_float(q.data(), expected.data(), d * d);
+
+        ggml_init_params gp = {ggml_tensor_overhead() * 16 + ggml_graph_overhead(), nullptr, true};
+        ggml_context* gctx  = ggml_init(gp);
+        ggml_tensor* out    = ggml_cpy(gctx, w, dst);
+        ggml_cgraph* gf     = ggml_new_graph(gctx);
+        ggml_build_forward_expand(gf, out);
+        ggml_status st = ggml_backend_graph_compute(metal, gf);
+        if (st != GGML_STATUS_SUCCESS) {
+            fprintf(stderr, "RESULT cpy-offset filler=%.1fGB COMPUTE-FAILED status=%d\n", filler_gb, (int)st);
+            return 2;
+        }
+        std::vector<float> got(d * d);
+        ggml_backend_tensor_get(dst, got.data(), 0, got.size() * sizeof(float));
+        int64_t n_bad = 0, n_mismatch = 0, first = -1;
+        for (int64_t i = 0; i < d * d; i++) {
+            if (!std::isfinite(got[i])) {
+                n_bad++;
+                if (first < 0) {
+                    first = i;
+                }
+            } else if (fabsf(got[i] - expected[i]) > 1e-6f) {
+                n_mismatch++;
+                if (first < 0) {
+                    first = i;
+                }
+            }
+        }
+        printf("RESULT cpy-offset filler=%.1fGB nonfinite=%lld mismatch=%lld first=%lld -> %s\n",
+               filler_gb, (long long)n_bad, (long long)n_mismatch, (long long)first,
+               (n_bad || n_mismatch) ? "FAIL" : "PASS");
+        ggml_backend_buffer_free(buf);
+        ggml_free(gctx);
+        ggml_free(ctx);
+        ggml_backend_free(metal);
+        return (n_bad || n_mismatch) ? 2 : 0;
     }
 
 }  // namespace
@@ -321,6 +434,16 @@ int main(int argc, char** argv) {
             backend_name = next();
         } else if (arg == "--nan-check") {
             nan_check = true;
+        } else if (arg == "--nan-stride") {
+            g_stride = strtoll(next(), nullptr, 10);
+        } else if (arg == "--nan-focus") {
+            if (sscanf(next(), "%lld,%lld,%lld",
+                       (long long*)&g_focus_a, (long long*)&g_focus_b, (long long*)&g_focus_stride) != 3) {
+                fprintf(stderr, "error: --nan-focus wants A,B,S (node range [A,B) chunked with stride S)\n");
+                return 1;
+            }
+        } else if (arg == "--cpy-offset-test") {
+            return run_cpy_offset_test(atof(next()));
         } else if (arg == "--synth") {
             SynthConfig cfg;
             if (!parse_synth(next(), cfg)) {
@@ -454,19 +577,49 @@ int main(int argc, char** argv) {
             memcpy(ctx_data.data(), sctx_rows.data(), static_cast<size_t>(text_dim * text_rows) * sizeof(float));
             sd::Tensor<float> sctx({text_dim, text_len}, std::move(ctx_data));
 
+            std::vector<int> synth_capture;
+            if (all_blocks) {
+                for (int b = 0; b < 40; b++) {
+                    synth_capture.push_back(b);
+                }
+            }
+            g_node_idx      = 0;
+            g_check_idx     = -1;
+            g_last_ok_check = -1;
             int64_t st0 = ggml_time_ms();
             auto out    = runner->compute_s2v(n_threads, sx, timestep, sctx, sref, smotion, scond, saudio,
                                               /*drop_motion=*/!with_motion,
                                               /*motion_frames_pix=*/73,
                                               /*motion_lat_frames=*/19,
-                                              /*capture_blocks=*/{});
+                                              synth_capture);
             int64_t st1 = ggml_time_ms();
+            if (all_blocks) {
+                for (auto& cp : runner->control_points) {
+                    auto ct = sd::make_sd_tensor_from_ggml<float>(cp.second);
+                    if (ct.empty()) {
+                        continue;
+                    }
+                    auto cs = scan_finite(ct);
+                    fprintf(stderr,
+                            "CAPTURE %-24s %s bad=%lld first=%lld min=%.6g max=%.6g shape=%s\n",
+                            cp.first.c_str(),
+                            cs.n_bad ? "NONFINITE" : "FINITE",
+                            (long long)cs.n_bad, (long long)cs.first_bad,
+                            cs.min_v, cs.max_v, shape_json(ct).c_str());
+                    if (!out_dir.empty()) {
+                        write_bin(out_dir + "/" + cp.first + ".bin", ct);
+                    }
+                }
+            }
             runner->release_control_points();  // free the compute buffer between sizes
             if (out.empty()) {
                 fprintf(stderr, "RESULT synth=%lldx%lldx%lld FORWARD-FAILED wall=%lld ms\n",
                         (long long)cfg.t, (long long)cfg.w, (long long)cfg.h, (long long)(st1 - st0));
                 n_nan++;
                 continue;
+            }
+            if (!out_dir.empty()) {
+                write_bin(out_dir + "/output.bin", out);
             }
             auto scan = scan_finite(out);
             fprintf(stderr,

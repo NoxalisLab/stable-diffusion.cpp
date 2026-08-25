@@ -1319,6 +1319,11 @@ namespace WAN {
                     video      = ggml_reshape_3d(gg, video, config.dim, seg_idx, 1);
                     auto rest  = ggml_ext_slice(gg, x, 1, seg_idx, x->ne[1]);
                     x          = ggml_concat(gg, video, rest, 1);
+                    if (observer) {
+                        char name[32];
+                        snprintf(name, sizeof(name), "inject_%02d", inj_id);
+                        observer(name, x);
+                    }
                 }
             }
 
@@ -1626,6 +1631,11 @@ namespace WAN {
                     for (int idx : capture_blocks) {
                         char name[32];
                         snprintf(name, sizeof(name), "block_%02d", idx);
+                        wanted.push_back(name);
+                    }
+                    for (int j = 0; j < 12; j++) {
+                        char name[32];
+                        snprintf(name, sizeof(name), "inject_%02d", j);
                         wanted.push_back(name);
                     }
                     wanted.push_back("merged_audio_emb");
