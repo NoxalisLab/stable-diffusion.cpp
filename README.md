@@ -10,6 +10,16 @@
 
 Diffusion model(SD,Flux,Wan,...) inference in pure C/C++
 
+> [!note] Noxalis Lab fork
+> This fork adds **Wan2.2-S2V-14B** (speech-to-video): a ggml wav2vec2
+> encoder, the S2V DiT forward (audio injection, FramePack, cond encoder)
+> and end-to-end `-M vid_gen --ref-audio voice.wav --init-img face.png`.
+> Every stage is verified numerically against the PyTorch reference
+> (per-block NRMSE gates; final output cos >= 0.9999 in f16, 0.999 in Q8_0).
+> Known issue: the full S2V graph NaNs on Metal at render size (upstream
+> ggml-metal execution bug); rendering is CPU-pinned until that is fixed.
+> Base: upstream master-827 (97d2990), additive only.
+
 ***Note that this project is under active development. \
 API and command-line option may change frequently.***
 
