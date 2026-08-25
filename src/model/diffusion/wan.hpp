@@ -1278,6 +1278,10 @@ namespace WAN {
             context = text_embedding_2->forward(ctx, context);  // [dim, text_len, 1]
 
             int64_t audio_frames = merged->ne[2];
+            // The injection reshapes the video tokens to one batch row per
+            // latent frame; a length mismatch would corrupt them silently
+            // (integer division below). The reference guarantees t == frames.
+            GGML_ASSERT(audio_frames == t_len && seg_idx % audio_frames == 0);
             for (int i = 0; i < config.num_layers; i++) {
                 auto block = std::dynamic_pointer_cast<WanAttentionBlock>(blocks["blocks." + std::to_string(i)]);
                 x          = block->forward_s2v(ctx, x, e0_vid, e0_zero, seg_idx, pe, context);
@@ -1527,13 +1531,16 @@ namespace WAN {
             s2v_append_grid_ids(ids, {30}, full_h, full_w);    // reference image
             if (with_motion) {
                 // buckets {1, 2, 16}: post at t=-1 full res, 2x at t=-3 half res,
-                // 4x at t=-19..-16 quarter res, spatial indices stretched over the
-                // full grid (rope_precompute's linspace over the target range)
+                // 4x quarter res: rope_precompute stretches its 4 token-frames
+                // over the whole covered range [start=-19, t_f=16), i.e.
+                // f_sam = np.linspace(19, 4, 4).astype(int) = {19, 14, 9, 4}
+                // conjugated (negative time), NOT 4 consecutive positions.
+                // Spatial indices are stretched over the full grid the same way.
                 s2v_append_grid_ids(ids, {-1}, full_h, full_w);
                 s2v_append_grid_ids(ids, {-3},
                                     s2v_linspace_int(0, (double)h_len - 1, (int)h_len / 2),
                                     s2v_linspace_int(0, (double)w_len - 1, (int)w_len / 2));
-                s2v_append_grid_ids(ids, {-19, -18, -17, -16},
+                s2v_append_grid_ids(ids, {-19, -14, -9, -4},
                                     s2v_linspace_int(0, (double)h_len - 1, (int)h_len / 4),
                                     s2v_linspace_int(0, (double)w_len - 1, (int)w_len / 4));
             }
