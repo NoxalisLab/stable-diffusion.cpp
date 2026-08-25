@@ -233,6 +233,7 @@ public:
     std::shared_ptr<VAE> first_stage_model;
     std::shared_ptr<VAE> preview_vae;
     std::shared_ptr<AudioVAERunner> audio_vae_model;
+    std::shared_ptr<Wav2Vec2::Wav2Vec2Runner> wav2vec_model;  // Wan2.2-S2V audio encoder
     std::shared_ptr<ControlNet> control_net;
     std::shared_ptr<IPAdapter::IPAdapterRunner> ip_adapter;
     sd::Tensor<float> ip_adapter_tokens;
@@ -709,6 +710,7 @@ public:
                            const sd_ctx_params_t* sd_ctx_params,
                            bool& use_tae,
                            bool& use_audio_vae,
+                           bool& use_audio_encoder,
                            bool& use_control_net) {
         if (strlen(SAFE_STR(sd_ctx_params->model_path)) > 0) {
             LOG_INFO("loading model from '%s'", sd_ctx_params->model_path);
@@ -821,6 +823,15 @@ public:
             }
         }
 
+        if (strlen(SAFE_STR(sd_ctx_params->audio_encoder_path)) > 0) {
+            LOG_INFO("loading audio encoder from '%s'", sd_ctx_params->audio_encoder_path);
+            if (!model_loader.init_from_file(sd_ctx_params->audio_encoder_path)) {
+                LOG_WARN("loading audio encoder weights from '%s' failed", sd_ctx_params->audio_encoder_path);
+            } else {
+                use_audio_encoder = true;
+            }
+        }
+
         if (strlen(SAFE_STR(sd_ctx_params->motion_module_path)) > 0) {
             LOG_INFO("loading motion module (AnimateDiff) from '%s'", sd_ctx_params->motion_module_path);
             if (!model_loader.init_from_file(sd_ctx_params->motion_module_path,
@@ -879,9 +890,10 @@ public:
         std::string rpc_servers_spec = SAFE_STR(sd_ctx_params->rpc_servers);
         add_rpc_devices(rpc_servers_spec);
 
-        bool use_tae         = false;
-        bool use_audio_vae   = false;
-        bool use_control_net = false;
+        bool use_tae           = false;
+        bool use_audio_vae     = false;
+        bool use_audio_encoder = false;
+        bool use_control_net   = false;
 
         rng = get_rng(sd_ctx_params->rng_type);
         if (sd_ctx_params->sampler_rng_type != RNG_TYPE_COUNT && sd_ctx_params->sampler_rng_type != sd_ctx_params->rng_type) {
@@ -897,7 +909,7 @@ public:
         model_manager->set_enable_mmap(enable_mmap);
         ModelLoader& model_loader = model_manager->loader();
 
-        if (!init_model_loader(model_loader, sd_ctx_params, use_tae, use_audio_vae, use_control_net)) {
+        if (!init_model_loader(model_loader, sd_ctx_params, use_tae, use_audio_vae, use_audio_encoder, use_control_net)) {
             return false;
         }
 
@@ -1548,6 +1560,21 @@ public:
                                             audio_vae_model,
                                             SDBackendModule::VAE,
                                             &vae_params_mem_size)) {
+                    return false;
+                }
+            }
+
+            if (use_audio_encoder) {
+                if (!ensure_backend_pair(SDBackendModule::TE)) {
+                    return false;
+                }
+                wav2vec_model = std::make_shared<Wav2Vec2::Wav2Vec2Runner>(backend_for(SDBackendModule::TE),
+                                                                           tensor_storage_map,
+                                                                           "audio_encoders.wav2vec2",
+                                                                           model_manager);
+                if (!register_runner_params("wav2vec2 audio encoder",
+                                            wav2vec_model,
+                                            SDBackendModule::TE)) {
                     return false;
                 }
             }
@@ -2739,8 +2766,13 @@ public:
                     diffusion_params.extra = AnimaDiffusionExtra{condition.c_t5_ids.empty() ? nullptr : &condition.c_t5_ids,
                                                                  condition.c_t5_weights.empty() ? nullptr : &condition.c_t5_weights};
                 } else if (sd_version_is_wan(version)) {
-                    diffusion_params.extra = WanDiffusionExtra{vace_context.empty() ? nullptr : &vace_context,
-                                                               vace_strength};
+                    WanDiffusionExtra wan_extra{vace_context.empty() ? nullptr : &vace_context,
+                                                vace_strength};
+                    if (version == VERSION_WAN2_2_S2V) {
+                        wan_extra.s2v_ref_latent  = condition.c_ref_images.empty() ? nullptr : &condition.c_ref_images[0];
+                        wan_extra.s2v_audio_input = condition.c_ref_audios.empty() ? nullptr : &condition.c_ref_audios[0];
+                    }
+                    diffusion_params.extra = wan_extra;
                 } else if (sd_version_is_hunyuan_video(version)) {
                     diffusion_params.extra = HunyuanVideoDiffusionExtra{
                         &guidance_tensor,
@@ -3589,6 +3621,7 @@ char* sd_ctx_params_to_str(const sd_ctx_params_t* sd_ctx_params) {
              "embeddings_connectors_path: %s\n"
              "vae_path: %s\n"
              "audio_vae_path: %s\n"
+             "audio_encoder_path: %s\n"
              "taesd_path: %s\n"
              "control_net_path: %s\n"
              "photo_maker_path: %s\n"
@@ -3623,6 +3656,7 @@ char* sd_ctx_params_to_str(const sd_ctx_params_t* sd_ctx_params) {
              SAFE_STR(sd_ctx_params->embeddings_connectors_path),
              SAFE_STR(sd_ctx_params->vae_path),
              SAFE_STR(sd_ctx_params->audio_vae_path),
+             SAFE_STR(sd_ctx_params->audio_encoder_path),
              SAFE_STR(sd_ctx_params->taesd_path),
              SAFE_STR(sd_ctx_params->control_net_path),
              SAFE_STR(sd_ctx_params->photo_maker_path),
@@ -5621,6 +5655,13 @@ SD_API bool generate_image(sd_ctx_t* sd_ctx,
         return false;
     }
 
+    // Same failure mode as H3: the S2V denoiser needs the audio/reference
+    // conditioning that only generate_video prepares.
+    if (sd_ctx->sd->version == VERSION_WAN2_2_S2V) {
+        LOG_ERROR("Wan2.2-S2V is a video model and cannot be run in img_gen mode; use --mode vid_gen");
+        return false;
+    }
+
     sd_ctx->sd->reset_cancel_flag();
 
     int64_t t0                    = ggml_time_ms();
@@ -6486,6 +6527,158 @@ static std::optional<ImageGenerationLatents> prepare_video_generation_latents(sd
         LOG_INFO("encode_first_stage completed, taking %" PRId64 " ms", t2 - t1);
     }
 
+    if (sd_ctx->sd->version == VERSION_WAN2_2_S2V) {
+        LOG_INFO("Wan2.2-S2V speech-to-video");
+        if (start_image.empty()) {
+            LOG_ERROR("Wan2.2-S2V requires a reference image (--init-img)");
+            return std::nullopt;
+        }
+        if (!end_image.empty()) {
+            LOG_WARN("Wan2.2-S2V does not use --end-img; ignoring it");
+        }
+        if (sd_vid_gen_params->ref_audios_count != 1 || sd_vid_gen_params->ref_audios == nullptr) {
+            LOG_ERROR("Wan2.2-S2V requires exactly one --ref-audio WAV (got %d)",
+                      sd_vid_gen_params->ref_audios_count);
+            return std::nullopt;
+        }
+        if (sd_ctx->sd->wav2vec_model == nullptr) {
+            LOG_ERROR("Wan2.2-S2V requires the wav2vec2 audio encoder (--audio-encoder)");
+            return std::nullopt;
+        }
+
+        // Reference pipeline constants (wan/configs/wan_s2v_14B.py): 73 pixel
+        // motion frames = 19 latent frames of history, absent on the first
+        // (and here only) segment but still part of the frame arithmetic.
+        const int motion_frames_pix = 73;
+        const int motion_lat_frames = 19;
+        const int wav2vec_fps       = 50;   // wav2vec2 conv stride 320 at 16 kHz
+        const int audio_native_fps  = 30;   // AudioEncoder.video_rate
+        int t_len                   = (request->frames + 3 + motion_frames_pix) / 4 - motion_lat_frames;
+        if (t_len < 1) {
+            LOG_ERROR("Wan2.2-S2V needs at least 5 video frames (got %d)", request->frames);
+            return std::nullopt;
+        }
+
+        const sd_audio_t& audio = sd_vid_gen_params->ref_audios[0];
+        if (audio.data == nullptr || audio.sample_count == 0 || audio.channels == 0 || audio.sample_rate == 0) {
+            LOG_ERROR("invalid Wan2.2-S2V reference audio");
+            return std::nullopt;
+        }
+
+        // resample to 16 kHz mono + per-utterance normalization (the HF
+        // Wav2Vec2FeatureExtractor do_normalize contract of the runner)
+        const int target_rate = sd_ctx->sd->wav2vec_model->input_sample_rate();
+        uint64_t out_samples  = static_cast<uint64_t>(std::llround(
+            static_cast<long double>(audio.sample_count) * target_rate / audio.sample_rate));
+        out_samples           = std::max<uint64_t>(1, out_samples);
+        std::vector<float> samples(out_samples);
+        for (uint64_t i = 0; i < out_samples; ++i) {
+            long double source_pos = static_cast<long double>(i) * audio.sample_rate / target_rate;
+            uint64_t source0       = std::min<uint64_t>(static_cast<uint64_t>(source_pos), audio.sample_count - 1);
+            uint64_t source1       = std::min<uint64_t>(source0 + 1, audio.sample_count - 1);
+            float fraction         = static_cast<float>(source_pos - source0);
+            float acc              = 0.f;
+            for (uint32_t channel = 0; channel < audio.channels; ++channel) {
+                float a = audio.data[source0 * audio.channels + channel];
+                float b = audio.data[source1 * audio.channels + channel];
+                acc += a + (b - a) * fraction;
+            }
+            samples[i] = acc / audio.channels;
+        }
+        double mean = 0.0;
+        for (float v : samples) {
+            mean += v;
+        }
+        mean /= samples.size();
+        double var = 0.0;
+        for (float v : samples) {
+            double d = v - mean;
+            var += d * d;
+        }
+        var /= samples.size();
+        double inv_std = 1.0 / std::sqrt(var + 1e-7);
+        for (float& v : samples) {
+            v = static_cast<float>((v - mean) * inv_std);
+        }
+
+        int64_t t1        = ggml_time_ms();
+        auto hidden_states = sd_ctx->sd->wav2vec_model->encode(
+            sd_ctx->sd->n_threads,
+            sd::Tensor<float>({static_cast<int64_t>(out_samples)}, std::move(samples)));
+        if (hidden_states.empty()) {
+            LOG_ERROR("wav2vec2 encoding of the reference audio failed");
+            return std::nullopt;
+        }
+        int64_t t2 = ggml_time_ms();
+        LOG_INFO("wav2vec2 encode completed, taking %" PRId64 " ms", t2 - t1);
+
+        // hidden_states: {1024, T_50Hz, 25}
+        const int64_t audio_dim  = hidden_states.shape()[0];
+        const int64_t t_wav      = hidden_states.shape()[1];
+        const int64_t num_layers = hidden_states.shape()[2];
+
+        // linear_interpolation 50 -> 30 Hz (align_corners=True), then the
+        // one-index-per-video-frame bucket of get_audio_embed_bucket_fps
+        // (m = 0, fixed_start = 0); zeros past the end of the audio.
+        int64_t t30 = static_cast<int64_t>(static_cast<double>(t_wav) / wav2vec_fps * audio_native_fps);
+        if (t30 < 1) {
+            LOG_ERROR("Wan2.2-S2V reference audio is too short");
+            return std::nullopt;
+        }
+        double bucket_scale = static_cast<double>(audio_native_fps) / request->fps;
+        int num_segments    = static_cast<int>(t30 / (request->frames * bucket_scale)) + 1;
+        if (num_segments > 1) {
+            LOG_ERROR("Wan2.2-S2V: the reference audio spans %d segments of %d frames; "
+                      "multi-segment autoregressive generation is not implemented — "
+                      "use audio no longer than %.2f s at %d fps (or raise --video-frames)",
+                      num_segments,
+                      request->frames,
+                      static_cast<double>(request->frames) / request->fps,
+                      request->fps);
+            return std::nullopt;
+        }
+
+        sd::Tensor<float> audio_feat = sd::zeros<float>({request->frames, audio_dim, num_layers});
+        for (int64_t frame = 0; frame < request->frames; ++frame) {
+            int64_t bi = static_cast<int64_t>(std::llround(static_cast<double>(frame) * bucket_scale));
+            if (bi >= t30) {
+                continue;  // zero embedding past the end of the audio
+            }
+            double source_pos = t30 > 1
+                                    ? static_cast<double>(bi) * (t_wav - 1) / (t30 - 1)
+                                    : 0.0;
+            int64_t source0   = std::min<int64_t>(static_cast<int64_t>(source_pos), t_wav - 1);
+            int64_t source1   = std::min<int64_t>(source0 + 1, t_wav - 1);
+            float fraction    = static_cast<float>(source_pos - source0);
+            for (int64_t layer = 0; layer < num_layers; ++layer) {
+                for (int64_t c = 0; c < audio_dim; ++c) {
+                    float a = hidden_states.index(c, source0, layer);
+                    float b = hidden_states.index(c, source1, layer);
+                    audio_feat.index(frame, c, layer) = a + (b - a) * fraction;
+                }
+            }
+        }
+        latents.reference_audio_latents.push_back(std::move(audio_feat));
+
+        int64_t t3    = ggml_time_ms();
+        auto ref_img  = start_image.reshape({start_image.shape()[0], start_image.shape()[1], 1, start_image.shape()[2], 1});
+        auto ref_latent = sd_ctx->sd->encode_first_stage(ref_img);
+        if (ref_latent.empty()) {
+            LOG_ERROR("failed to encode the Wan2.2-S2V reference image");
+            return std::nullopt;
+        }
+        int64_t t4 = ggml_time_ms();
+        LOG_INFO("encode_first_stage completed, taking %" PRId64 " ms", t4 - t3);
+        latents.ref_latents.push_back(std::move(ref_latent));
+
+        // lat_target_frames of the reference: NOT the generic Wan (T-1)/4+1
+        latents.init_latent = sd::zeros<float>({request->width / request->vae_scale_factor,
+                                                request->height / request->vae_scale_factor,
+                                                t_len,
+                                                sd_ctx->sd->get_latent_channel(),
+                                                1});
+    }
+
     if (latents.init_latent.empty()) {
         latents.init_latent = sd_ctx->sd->generate_init_latent(request->width, request->height, request->frames, true);
     }
@@ -6535,6 +6728,10 @@ static ImageGenerationEmbeds prepare_video_generation_embeds(sd_ctx_t* sd_ctx,
                 latents.keyframe_indices);
         }
     }
+    if (sd_ctx->sd->version == VERSION_WAN2_2_S2V) {
+        embeds.cond.c_ref_images = latents.ref_latents;
+        embeds.cond.c_ref_audios = latents.reference_audio_latents;
+    }
     if (request.use_uncond) {
         condition_params.text  = request.negative_prompt;
         embeds.uncond          = sd_ctx->sd->cond_stage_model->get_learned_condition(sd_ctx->sd->n_threads,
@@ -6547,6 +6744,15 @@ static ImageGenerationEmbeds prepare_video_generation_embeds(sd_ctx_t* sd_ctx,
             embeds.uncond.c_reference_blocks = latents.minimax_reference_blocks;
             embeds.uncond.c_position_ids     = embeds.cond.c_position_ids;
         }
+        if (sd_ctx->sd->version == VERSION_WAN2_2_S2V) {
+            embeds.uncond.c_ref_images = latents.ref_latents;
+            // the reference CFG keeps ref/motion on the unconditional branch
+            // but zeroes the audio ("audio_input": 0.0 * audio_input)
+            embeds.uncond.c_ref_audios.clear();
+            for (const auto& audio_feat : latents.reference_audio_latents) {
+                embeds.uncond.c_ref_audios.push_back(sd::zeros<float>(audio_feat.shape()));
+            }
+        }
     }
 
     int64_t t1 = ggml_time_ms();
@@ -6558,7 +6764,8 @@ static ImageGenerationEmbeds prepare_video_generation_embeds(sd_ctx_t* sd_ctx,
 static sd_image_t* decode_video_outputs(sd_ctx_t* sd_ctx,
                                         const GenerationRequest& request,
                                         const sd::Tensor<float>& final_latent,
-                                        int* num_frames_out) {
+                                        int* num_frames_out,
+                                        int64_t drop_head_frames = 0) {
     if (final_latent.empty()) {
         LOG_ERROR("no latent video to decode");
         return nullptr;
@@ -6591,6 +6798,9 @@ static sd_image_t* decode_video_outputs(sd_ctx_t* sd_ctx,
               (int)vid.shape()[1],
               (int)vid.shape()[2],
               (int)vid.shape()[3]);
+    if (drop_head_frames > 0 && vid.shape()[2] > drop_head_frames) {
+        vid = sd::ops::slice(vid, 2, drop_head_frames, vid.shape()[2]);
+    }
     if (request.frames > 0 &&
         vid.shape()[2] > request.frames) {
         vid = sd::ops::slice(vid, 2, 0, request.frames);
@@ -7204,7 +7414,30 @@ SD_API bool generate_video(sd_ctx_t* sd_ctx,
         free_sd_audio(generated_audio);
         return false;
     }
-    auto result = decode_video_outputs(sd_ctx, latent_upscale_enabled ? hires_request : request, final_latent, num_frames_out);
+    int64_t drop_head_frames = 0;
+    if (sd_ctx->sd->version == VERSION_WAN2_2_S2V && !latents.ref_latents.empty()) {
+        // verification stats of the pre-VAE latent (informative gate)
+        double latent_mean = 0.0;
+        for (int64_t i = 0; i < final_latent.numel(); ++i) {
+            latent_mean += final_latent[i];
+        }
+        latent_mean /= final_latent.numel();
+        double latent_var = 0.0;
+        for (int64_t i = 0; i < final_latent.numel(); ++i) {
+            double d = final_latent[i] - latent_mean;
+            latent_var += d * d;
+        }
+        latent_var /= final_latent.numel();
+        LOG_INFO("S2V final pre-VAE latent: mean %.6f, std %.6f, numel %" PRId64,
+                 latent_mean,
+                 std::sqrt(latent_var),
+                 final_latent.numel());
+        // first-segment decode of the reference: prefix the reference-image
+        // latent for the causal VAE warm-up, then drop the first 3 frames
+        final_latent     = sd::ops::concat(latents.ref_latents[0], final_latent, 2);
+        drop_head_frames = 3;
+    }
+    auto result = decode_video_outputs(sd_ctx, latent_upscale_enabled ? hires_request : request, final_latent, num_frames_out, drop_head_frames);
     if (result == nullptr) {
         free_sd_audio(generated_audio);
         return false;

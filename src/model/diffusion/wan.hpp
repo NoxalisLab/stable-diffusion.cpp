@@ -1670,11 +1670,53 @@ namespace WAN {
             runner_done();
         }
 
+        // One denoising step of the S2V sampling loop, driven by the generic
+        // sampler through DiffusionParams. Single segment only: no motion
+        // history (drop_motion, the reference first-clip semantics) and zero
+        // pose conditioning (the reference passes zeros when no pose video).
+        sd::Tensor<float> compute_s2v_step(int n_threads,
+                                           const DiffusionParams& diffusion_params,
+                                           const WanDiffusionExtra* extra) {
+            GGML_ASSERT(extra->s2v_ref_latent != nullptr && !extra->s2v_ref_latent->empty());
+            GGML_ASSERT(extra->s2v_audio_input != nullptr && !extra->s2v_audio_input->empty());
+            GGML_ASSERT(diffusion_params.context != nullptr && !diffusion_params.context->empty());
+            const auto& x  = *diffusion_params.x;
+            const auto& ts = *diffusion_params.timesteps;
+            GGML_ASSERT(ts.numel() >= 1);
+            float timestep = ts.data()[0];
+
+            // zero-pad the text embeddings to text_len rows (reference contract)
+            const auto& raw_context   = *diffusion_params.context;
+            int64_t text_dim          = raw_context.shape()[0];
+            int64_t n_rows            = raw_context.numel() / text_dim;
+            sd::Tensor<float> context = raw_context;
+            if (n_rows < config.text_len) {
+                context = sd::zeros<float>({text_dim, config.text_len, 1});
+                std::copy_n(raw_context.data(), static_cast<size_t>(n_rows * text_dim), context.data());
+            }
+
+            sd::Tensor<float> cond_states = sd::zeros<float>({x.shape()[0], x.shape()[1], x.shape()[2], config.cond_dim});
+
+            auto out = compute_s2v(n_threads,
+                                   x,
+                                   timestep,
+                                   context,
+                                   *extra->s2v_ref_latent,
+                                   sd::Tensor<float>(),
+                                   cond_states,
+                                   *extra->s2v_audio_input,
+                                   /*drop_motion=*/true);
+            return restore_trailing_singleton_dims(std::move(out), x.dim());
+        }
+
         sd::Tensor<float> compute(int n_threads,
                                   const DiffusionParams& diffusion_params) override {
             GGML_ASSERT(diffusion_params.x != nullptr);
             GGML_ASSERT(diffusion_params.timesteps != nullptr);
             const auto* extra = diffusion_extra_as<WanDiffusionExtra>(diffusion_params);
+            if (config.model_type == "s2v") {
+                return compute_s2v_step(n_threads, diffusion_params, extra);
+            }
             return compute(n_threads,
                            *diffusion_params.x,
                            *diffusion_params.timesteps,

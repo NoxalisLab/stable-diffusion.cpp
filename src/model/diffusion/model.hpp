@@ -69,6 +69,11 @@ struct AnimaDiffusionExtra {
 struct WanDiffusionExtra {
     const sd::Tensor<float>* vace_context = nullptr;
     float vace_strength                   = 1.f;
+    // S2V (speech-to-video): constant across the sampling loop. The CFG
+    // unconditional branch passes a zeroed audio tensor (never null) so the
+    // audio encoder still runs, matching the reference "0.0 * audio_input".
+    const sd::Tensor<float>* s2v_ref_latent  = nullptr;
+    const sd::Tensor<float>* s2v_audio_input = nullptr;
 };
 
 struct HiDreamO1DiffusionExtra {
