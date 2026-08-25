@@ -86,7 +86,14 @@ namespace Wav2Vec2 {
                 result     = (result == nullptr) ? part : ggml_add(ctx, result, part);
             }
         }
-        return ggml_reshape_3d(ctx, result, im2col->ne[1], w->ne[2], im2col->ne[2]);  // ne [OL, OC, N]
+        // result is [M = OL*N, OC]: the flat order is (ol, n, oc), so a plain
+        // reshape to [OL, OC, N] would interleave batch and channels for N > 1.
+        int64_t OL = im2col->ne[1], N = im2col->ne[2];
+        if (N == 1) {
+            return ggml_reshape_3d(ctx, result, OL, w->ne[2], 1);  // ne [OL, OC, 1]
+        }
+        result = ggml_reshape_3d(ctx, result, OL, N, w->ne[2]);
+        return ggml_ext_cont(ctx, ggml_permute(ctx, result, 0, 2, 1, 3));  // ne [OL, OC, N]
     }
 
     struct Conv1d : public UnaryBlock {
