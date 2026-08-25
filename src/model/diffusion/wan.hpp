@@ -1671,8 +1671,12 @@ namespace WAN {
                 return gf;
             };
 
-            bool keep = !capture_blocks.empty();
-            return take_or_empty(GGMLRunner::compute<float>(get_graph, n_threads, !keep, !keep, !keep));
+            // Keep the compute buffer across calls: the sampling loop invokes
+            // this every step (twice with CFG) and freeing the ~10 GB buffer
+            // per forward causes re-allocation churn. The sampler's
+            // RunnerDoneOnExit (or release_control_points for the capture
+            // path) performs the final runner_done().
+            return take_or_empty(GGMLRunner::compute<float>(get_graph, n_threads, false, false, false));
         }
 
         sd::Tensor<float> get_control_point(const std::string& name) {
