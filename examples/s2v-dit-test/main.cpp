@@ -1,0 +1,333 @@
+// s2v-dit-test: run one Wan2.2-S2V-14B DiT forward on the Phase 2 reference
+// corpus and dump the gate control points as raw f32 .bin + shapes.json, in
+// the layout the arbiter (docs/specs/s2v-port/prototype/compare_tensors.py)
+// expects:
+//   block_00, block_01, block_20, block_39   [1, L, 5120]  block outputs
+//                                            (before the audio injection)
+//   output                                   [C, T, H, W]  final latent
+//
+// Inputs are the .npy dumps of every tensor argument of the reference
+// noise_model.forward at step 0 (names = the Python parameter names).
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "core/ggml_extend.hpp"
+#include "model/diffusion/wan.hpp"
+#include "model_manager.h"
+#include "stable-diffusion.h"
+
+namespace {
+
+    void log_callback(sd_log_level_t level, const char* text, void* /*data*/) {
+        const char* tag = "INFO ";
+        switch (level) {
+            case SD_LOG_DEBUG:
+                return;
+            case SD_LOG_INFO:
+                tag = "INFO ";
+                break;
+            case SD_LOG_WARN:
+                tag = "WARN ";
+                break;
+            case SD_LOG_ERROR:
+                tag = "ERROR";
+                break;
+            default:
+                break;
+        }
+        fprintf(stderr, "[%s] %s", tag, text);
+    }
+
+    // Minimal .npy reader: f32 ('<f4'), C-order, header v1/v2.
+    bool load_npy(const std::string& path, std::vector<int64_t>& np_shape, std::vector<float>& data) {
+        std::ifstream f(path, std::ios::binary);
+        if (!f.is_open()) {
+            fprintf(stderr, "error: cannot open '%s'\n", path.c_str());
+            return false;
+        }
+        char magic[6];
+        uint8_t ver[2];
+        f.read(magic, 6);
+        f.read(reinterpret_cast<char*>(ver), 2);
+        if (!f.good() || memcmp(magic, "\x93NUMPY", 6) != 0) {
+            fprintf(stderr, "error: '%s' is not a .npy file\n", path.c_str());
+            return false;
+        }
+        uint32_t header_len = 0;
+        if (ver[0] == 1) {
+            uint16_t l = 0;
+            f.read(reinterpret_cast<char*>(&l), 2);
+            header_len = l;
+        } else {
+            f.read(reinterpret_cast<char*>(&header_len), 4);
+        }
+        std::string header(header_len, '\0');
+        f.read(header.data(), header_len);
+        if (header.find("'<f4'") == std::string::npos || header.find("'fortran_order': False") == std::string::npos) {
+            fprintf(stderr, "error: '%s': only C-order '<f4' arrays are supported\n", path.c_str());
+            return false;
+        }
+        size_t p0 = header.find("'shape': (");
+        size_t p1 = header.find(')', p0);
+        if (p0 == std::string::npos || p1 == std::string::npos) {
+            fprintf(stderr, "error: '%s': malformed npy header\n", path.c_str());
+            return false;
+        }
+        np_shape.clear();
+        std::string dims = header.substr(p0 + 10, p1 - p0 - 10);
+        for (size_t i = 0; i < dims.size();) {
+            while (i < dims.size() && (dims[i] == ' ' || dims[i] == ',')) {
+                i++;
+            }
+            if (i >= dims.size()) {
+                break;
+            }
+            np_shape.push_back(strtoll(dims.c_str() + i, nullptr, 10));
+            while (i < dims.size() && dims[i] != ',') {
+                i++;
+            }
+        }
+        int64_t numel = 1;
+        for (int64_t d : np_shape) {
+            numel *= d;
+        }
+        data.resize(static_cast<size_t>(numel));
+        f.read(reinterpret_cast<char*>(data.data()), numel * sizeof(float));
+        if (!f.good()) {
+            fprintf(stderr, "error: '%s': truncated data\n", path.c_str());
+            return false;
+        }
+        return true;
+    }
+
+    // numpy C-order shape -> sd::Tensor shape (lowest dim first), leading
+    // singleton batch dims dropped down to <= 4 dims.
+    sd::Tensor<float> load_npy_tensor(const std::string& path) {
+        std::vector<int64_t> np_shape;
+        std::vector<float> data;
+        if (!load_npy(path, np_shape, data)) {
+            return {};
+        }
+        while (np_shape.size() > 4 && np_shape.front() == 1) {
+            np_shape.erase(np_shape.begin());
+        }
+        if (np_shape.size() > 4) {
+            fprintf(stderr, "error: '%s': more than 4 non-singleton dims\n", path.c_str());
+            return {};
+        }
+        std::vector<int64_t> shape(np_shape.rbegin(), np_shape.rend());
+        return sd::Tensor<float>(shape, std::move(data));
+    }
+
+    bool write_bin(const std::string& path, const sd::Tensor<float>& tensor) {
+        std::ofstream file(path, std::ios::binary);
+        if (!file.is_open()) {
+            fprintf(stderr, "error: cannot write '%s'\n", path.c_str());
+            return false;
+        }
+        file.write(reinterpret_cast<const char*>(tensor.data()),
+                   static_cast<std::streamsize>(tensor.numel() * sizeof(float)));
+        return file.good();
+    }
+
+    std::string shape_json(const sd::Tensor<float>& tensor) {
+        const auto& s = tensor.shape();
+        std::string out = "[";
+        for (size_t i = s.size(); i > 0; i--) {
+            out += std::to_string(s[i - 1]);
+            if (i > 1) {
+                out += ", ";
+            }
+        }
+        return out + "]";
+    }
+
+    void print_usage(const char* argv0) {
+        fprintf(stderr,
+                "usage: %s --model <wan-s2v.gguf> --inputs <dir with .npy> --out <dir> "
+                "[--threads N] [--with-motion]\n",
+                argv0);
+    }
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    std::string model_path, inputs_dir, out_dir;
+    int n_threads    = 8;
+    bool with_motion = false;
+    bool all_blocks  = false;
+    bool force_f32   = false;
+    for (int i = 1; i < argc; i++) {
+        std::string arg = argv[i];
+        auto next       = [&]() -> const char* {
+            if (i + 1 >= argc) {
+                print_usage(argv[0]);
+                exit(1);
+            }
+            return argv[++i];
+        };
+        if (arg == "--model") {
+            model_path = next();
+        } else if (arg == "--inputs") {
+            inputs_dir = next();
+        } else if (arg == "--out") {
+            out_dir = next();
+        } else if (arg == "--threads") {
+            n_threads = atoi(next());
+        } else if (arg == "--with-motion") {
+            with_motion = true;
+        } else if (arg == "--all-blocks") {
+            all_blocks = true;
+        } else if (arg == "--f32") {
+            force_f32 = true;
+        } else {
+            print_usage(argv[0]);
+            return 1;
+        }
+    }
+    if (model_path.empty() || inputs_dir.empty() || out_dir.empty()) {
+        print_usage(argv[0]);
+        return 1;
+    }
+
+    sd_set_log_callback(log_callback, nullptr);
+
+    auto x           = load_npy_tensor(inputs_dir + "/x_0.npy");
+    auto t_tensor    = load_npy_tensor(inputs_dir + "/t.npy");
+    auto context_raw = load_npy_tensor(inputs_dir + "/context_0.npy");
+    auto ref         = load_npy_tensor(inputs_dir + "/ref_latents.npy");
+    auto motion      = load_npy_tensor(inputs_dir + "/motion_latents.npy");
+    auto cond        = load_npy_tensor(inputs_dir + "/cond_states.npy");
+    auto audio       = load_npy_tensor(inputs_dir + "/audio_input.npy");
+    if (x.empty() || t_tensor.empty() || context_raw.empty() || ref.empty() ||
+        motion.empty() || cond.empty() || audio.empty()) {
+        fprintf(stderr, "error: failed to load the reference inputs from '%s'\n", inputs_dir.c_str());
+        return 1;
+    }
+    float timestep = t_tensor.data()[0];
+
+    // zero-pad the text embeddings to text_len rows (the reference pads to 512)
+    const int64_t text_len = 512;
+    const int64_t text_dim = context_raw.shape()[0];
+    int64_t n_rows         = context_raw.numel() / text_dim;
+    std::vector<float> ctx_data(static_cast<size_t>(text_dim * text_len), 0.f);
+    memcpy(ctx_data.data(), context_raw.data(), static_cast<size_t>(n_rows * text_dim) * sizeof(float));
+    sd::Tensor<float> context({text_dim, text_len}, std::move(ctx_data));
+
+    fprintf(stderr, "inputs loaded: x %s, audio %s, timestep %.1f\n",
+            shape_json(x).c_str(), shape_json(audio).c_str(), timestep);
+
+    ggml_backend_t backend = sd_backend_cpu_init();
+    if (backend == nullptr) {
+        fprintf(stderr, "error: failed to init CPU backend\n");
+        return 1;
+    }
+
+    auto model_manager = std::make_shared<ModelManager>();
+    model_manager->set_n_threads(n_threads);
+    ModelLoader& model_loader = model_manager->loader();
+    if (!model_loader.init_from_file_and_convert_name(model_path, "model.diffusion_model.")) {
+        fprintf(stderr, "error: failed to load model '%s'\n", model_path.c_str());
+        return 1;
+    }
+
+    if (force_f32) {
+        for (auto& [name, ts] : model_loader.get_tensor_storage_map()) {
+            ts.expected_type = GGML_TYPE_F32;
+        }
+    }
+    auto runner = std::make_shared<WAN::WanRunner>(backend,
+                                                   model_loader.get_tensor_storage_map(),
+                                                   "model.diffusion_model",
+                                                   model_loader.get_sd_version(),
+                                                   model_manager);
+    if (!model_manager->register_runner_params("Wan2.2-S2V DiT test",
+                                               *runner,
+                                               "model.diffusion_model",
+                                               ModelManager::ResidencyMode::ParamBackend,
+                                               backend,
+                                               backend) ||
+        !model_manager->validate_registered_tensors()) {
+        fprintf(stderr, "error: failed to register model tensors\n");
+        return 1;
+    }
+    fprintf(stderr, "model loaded (%s)\n", runner->get_desc().c_str());
+
+    std::vector<int> capture_blocks = {0, 1, 20, 39};
+    if (all_blocks) {
+        capture_blocks.clear();
+        for (int i = 0; i < 40; i++) {
+            capture_blocks.push_back(i);
+        }
+    }
+    int64_t t0  = ggml_time_ms();
+    auto output = runner->compute_s2v(n_threads,
+                                      x,
+                                      timestep,
+                                      context,
+                                      ref,
+                                      motion,
+                                      cond,
+                                      audio,
+                                      /*drop_motion=*/!with_motion,
+                                      /*motion_frames_pix=*/73,
+                                      /*motion_lat_frames=*/19,
+                                      capture_blocks);
+    int64_t t1 = ggml_time_ms();
+    if (output.empty()) {
+        fprintf(stderr, "error: forward failed\n");
+        return 1;
+    }
+    fprintf(stderr, "forward done in %lld ms\n", (long long)(t1 - t0));
+
+    std::string shapes = "{\n";
+    bool first         = true;
+    auto dump          = [&](const std::string& name, const sd::Tensor<float>& tensor) -> bool {
+        if (tensor.empty()) {
+            fprintf(stderr, "error: control point '%s' was not captured\n", name.c_str());
+            return false;
+        }
+        if (!write_bin(out_dir + "/" + name + ".bin", tensor)) {
+            return false;
+        }
+        if (!first) {
+            shapes += ",\n";
+        }
+        first = false;
+        shapes += "  \"" + name + "\": " + shape_json(tensor);
+        return true;
+    };
+
+    for (auto& cp : runner->control_points) {
+        if (!dump(cp.first, sd::make_sd_tensor_from_ggml<float>(cp.second))) {
+            return 1;
+        }
+    }
+    if (!dump("output", output)) {
+        return 1;
+    }
+    shapes += "\n}\n";
+
+    std::ofstream shapes_file(out_dir + "/shapes.json");
+    if (!shapes_file.is_open()) {
+        fprintf(stderr, "error: cannot write shapes.json in '%s'\n", out_dir.c_str());
+        return 1;
+    }
+    shapes_file << shapes;
+    shapes_file.close();
+
+    runner->release_control_points();
+    fprintf(stderr, "dumped %zu control points + output to %s\n", capture_blocks.size(), out_dir.c_str());
+
+    model_manager.reset();
+    runner.reset();
+    ggml_backend_free(backend);
+    return 0;
+}
