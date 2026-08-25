@@ -16,6 +16,7 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -153,8 +154,75 @@ namespace {
     void print_usage(const char* argv0) {
         fprintf(stderr,
                 "usage: %s --model <wan-s2v.gguf> --inputs <dir with .npy> --out <dir> "
-                "[--threads N] [--with-motion] [--backend cpu|gpu]\n",
-                argv0);
+                "[--threads N] [--with-motion] [--backend cpu|gpu]\n"
+                "   or: %s --model <wan-s2v.gguf> --synth TxWxH [--synth TxWxH ...] "
+                "[--seed N] [--timestep T] [--backend cpu|gpu]\n"
+                "  --synth runs seeded uniform[-1,1] inputs at latent size T frames x "
+                "W x H (e.g. 3x104x60), several configs share one model load, and each "
+                "forward is scanned for non-finite output values.\n",
+                argv0, argv0);
+    }
+
+    // TxWxH, latent-space sizes (W and H must be multiples of the 2x2 patch).
+    struct SynthConfig {
+        int64_t t = 0, w = 0, h = 0;
+    };
+
+    bool parse_synth(const char* s, SynthConfig& cfg) {
+        char* end = nullptr;
+        cfg.t     = strtoll(s, &end, 10);
+        if (end == s || *end != 'x') {
+            return false;
+        }
+        s     = end + 1;
+        cfg.w = strtoll(s, &end, 10);
+        if (end == s || *end != 'x') {
+            return false;
+        }
+        s     = end + 1;
+        cfg.h = strtoll(s, &end, 10);
+        return end != s && *end == '\0' && cfg.t > 0 && cfg.w > 0 && cfg.h > 0 &&
+               cfg.w % 2 == 0 && cfg.h % 2 == 0;
+    }
+
+    sd::Tensor<float> synth_uniform(const std::vector<int64_t>& shape, std::mt19937& rng) {
+        std::uniform_real_distribution<float> dist(-1.f, 1.f);
+        int64_t numel = 1;
+        for (int64_t d : shape) {
+            numel *= d;
+        }
+        std::vector<float> data(static_cast<size_t>(numel));
+        for (auto& v : data) {
+            v = dist(rng);
+        }
+        return sd::Tensor<float>(shape, std::move(data));
+    }
+
+    struct FiniteScan {
+        int64_t n_bad     = 0;
+        int64_t first_bad = -1;
+        float min_v       = 0.f;
+        float max_v       = 0.f;
+    };
+
+    FiniteScan scan_finite(const sd::Tensor<float>& t) {
+        FiniteScan r;
+        const float* v = t.data();
+        int64_t n      = t.numel();
+        r.min_v        = INFINITY;
+        r.max_v        = -INFINITY;
+        for (int64_t i = 0; i < n; i++) {
+            if (!std::isfinite(v[i])) {
+                r.n_bad++;
+                if (r.first_bad < 0) {
+                    r.first_bad = i;
+                }
+            } else {
+                r.min_v = std::min(r.min_v, v[i]);
+                r.max_v = std::max(r.max_v, v[i]);
+            }
+        }
+        return r;
     }
 
     // --nan-check: per-node eval callback that reports the first op producing
@@ -223,6 +291,9 @@ int main(int argc, char** argv) {
     bool all_blocks          = false;
     bool force_f32           = false;
     bool nan_check           = false;
+    std::vector<SynthConfig> synth_configs;
+    uint32_t synth_seed  = 42;
+    float synth_timestep = 999.f;
     for (int i = 1; i < argc; i++) {
         std::string arg = argv[i];
         auto next       = [&]() -> const char* {
@@ -250,42 +321,58 @@ int main(int argc, char** argv) {
             backend_name = next();
         } else if (arg == "--nan-check") {
             nan_check = true;
+        } else if (arg == "--synth") {
+            SynthConfig cfg;
+            if (!parse_synth(next(), cfg)) {
+                fprintf(stderr, "error: --synth wants TxWxH with even W and H, e.g. 3x104x60\n");
+                return 1;
+            }
+            synth_configs.push_back(cfg);
+        } else if (arg == "--seed") {
+            synth_seed = static_cast<uint32_t>(strtoul(next(), nullptr, 10));
+        } else if (arg == "--timestep") {
+            synth_timestep = strtof(next(), nullptr);
         } else {
             print_usage(argv[0]);
             return 1;
         }
     }
-    if (model_path.empty() || inputs_dir.empty() || out_dir.empty()) {
+    bool synth = !synth_configs.empty();
+    if (model_path.empty() || (!synth && (inputs_dir.empty() || out_dir.empty()))) {
         print_usage(argv[0]);
         return 1;
     }
 
     sd_set_log_callback(log_callback, nullptr);
 
-    auto x           = load_npy_tensor(inputs_dir + "/x_0.npy");
-    auto t_tensor    = load_npy_tensor(inputs_dir + "/t.npy");
-    auto context_raw = load_npy_tensor(inputs_dir + "/context_0.npy");
-    auto ref         = load_npy_tensor(inputs_dir + "/ref_latents.npy");
-    auto motion      = load_npy_tensor(inputs_dir + "/motion_latents.npy");
-    auto cond        = load_npy_tensor(inputs_dir + "/cond_states.npy");
-    auto audio       = load_npy_tensor(inputs_dir + "/audio_input.npy");
-    if (x.empty() || t_tensor.empty() || context_raw.empty() || ref.empty() ||
-        motion.empty() || cond.empty() || audio.empty()) {
-        fprintf(stderr, "error: failed to load the reference inputs from '%s'\n", inputs_dir.c_str());
-        return 1;
+    sd::Tensor<float> x, context, ref, motion, cond, audio;
+    float timestep = synth_timestep;
+    if (!synth) {
+        x                = load_npy_tensor(inputs_dir + "/x_0.npy");
+        auto t_tensor    = load_npy_tensor(inputs_dir + "/t.npy");
+        auto context_raw = load_npy_tensor(inputs_dir + "/context_0.npy");
+        ref              = load_npy_tensor(inputs_dir + "/ref_latents.npy");
+        motion           = load_npy_tensor(inputs_dir + "/motion_latents.npy");
+        cond             = load_npy_tensor(inputs_dir + "/cond_states.npy");
+        audio            = load_npy_tensor(inputs_dir + "/audio_input.npy");
+        if (x.empty() || t_tensor.empty() || context_raw.empty() || ref.empty() ||
+            motion.empty() || cond.empty() || audio.empty()) {
+            fprintf(stderr, "error: failed to load the reference inputs from '%s'\n", inputs_dir.c_str());
+            return 1;
+        }
+        timestep = t_tensor.data()[0];
+
+        // zero-pad the text embeddings to text_len rows (the reference pads to 512)
+        const int64_t text_len = 512;
+        const int64_t text_dim = context_raw.shape()[0];
+        int64_t n_rows         = context_raw.numel() / text_dim;
+        std::vector<float> ctx_data(static_cast<size_t>(text_dim * text_len), 0.f);
+        memcpy(ctx_data.data(), context_raw.data(), static_cast<size_t>(n_rows * text_dim) * sizeof(float));
+        context = sd::Tensor<float>({text_dim, text_len}, std::move(ctx_data));
+
+        fprintf(stderr, "inputs loaded: x %s, audio %s, timestep %.1f\n",
+                shape_json(x).c_str(), shape_json(audio).c_str(), timestep);
     }
-    float timestep = t_tensor.data()[0];
-
-    // zero-pad the text embeddings to text_len rows (the reference pads to 512)
-    const int64_t text_len = 512;
-    const int64_t text_dim = context_raw.shape()[0];
-    int64_t n_rows         = context_raw.numel() / text_dim;
-    std::vector<float> ctx_data(static_cast<size_t>(text_dim * text_len), 0.f);
-    memcpy(ctx_data.data(), context_raw.data(), static_cast<size_t>(n_rows * text_dim) * sizeof(float));
-    sd::Tensor<float> context({text_dim, text_len}, std::move(ctx_data));
-
-    fprintf(stderr, "inputs loaded: x %s, audio %s, timestep %.1f\n",
-            shape_json(x).c_str(), shape_json(audio).c_str(), timestep);
 
     // --backend gpu mirrors wav2vec2-test: the Metal-vs-CPU parity check.
     ggml_backend_t backend = nullptr;
@@ -342,6 +429,61 @@ int main(int argc, char** argv) {
 
     if (nan_check) {
         sd_set_backend_eval_callback(nan_check_cb, nullptr);
+    }
+
+    if (synth) {
+        const int64_t latent_ch = 16, audio_dim = 1024, audio_layers = 25;
+        const int64_t text_dim = 4096, text_len = 512, text_rows = 10;
+        int n_nan = 0;
+        for (const auto& cfg : synth_configs) {
+            std::mt19937 rng(synth_seed);
+            auto sx   = synth_uniform({cfg.w, cfg.h, cfg.t, latent_ch}, rng);
+            auto sref = synth_uniform({cfg.w, cfg.h, 1, latent_ch}, rng);
+            sd::Tensor<float> smotion;
+            if (with_motion) {
+                smotion = synth_uniform({cfg.w, cfg.h, 19, latent_ch}, rng);
+            }
+            // zero pose conditioning, matching the sampler's single-segment path
+            sd::Tensor<float> scond({cfg.w, cfg.h, cfg.t, latent_ch},
+                                    std::vector<float>(static_cast<size_t>(cfg.w * cfg.h * cfg.t * latent_ch), 0.f));
+            // 4*t+1 audio pixel frames -> exactly t latent frames after the
+            // causal encoder's x4 downsample and the motion-frame slice
+            auto saudio = synth_uniform({4 * cfg.t + 1, audio_dim, audio_layers}, rng);
+            auto sctx_rows = synth_uniform({text_dim, text_rows}, rng);
+            std::vector<float> ctx_data(static_cast<size_t>(text_dim * text_len), 0.f);
+            memcpy(ctx_data.data(), sctx_rows.data(), static_cast<size_t>(text_dim * text_rows) * sizeof(float));
+            sd::Tensor<float> sctx({text_dim, text_len}, std::move(ctx_data));
+
+            int64_t st0 = ggml_time_ms();
+            auto out    = runner->compute_s2v(n_threads, sx, timestep, sctx, sref, smotion, scond, saudio,
+                                              /*drop_motion=*/!with_motion,
+                                              /*motion_frames_pix=*/73,
+                                              /*motion_lat_frames=*/19,
+                                              /*capture_blocks=*/{});
+            int64_t st1 = ggml_time_ms();
+            runner->release_control_points();  // free the compute buffer between sizes
+            if (out.empty()) {
+                fprintf(stderr, "RESULT synth=%lldx%lldx%lld FORWARD-FAILED wall=%lld ms\n",
+                        (long long)cfg.t, (long long)cfg.w, (long long)cfg.h, (long long)(st1 - st0));
+                n_nan++;
+                continue;
+            }
+            auto scan = scan_finite(out);
+            fprintf(stderr,
+                    "RESULT synth=%lldx%lldx%lld vid_tokens=%lld %s bad=%lld first=%lld min=%.4g max=%.4g wall=%lld ms\n",
+                    (long long)cfg.t, (long long)cfg.w, (long long)cfg.h,
+                    (long long)(cfg.t * (cfg.w / 2) * (cfg.h / 2)),
+                    scan.n_bad ? "NONFINITE" : "FINITE",
+                    (long long)scan.n_bad, (long long)scan.first_bad,
+                    scan.min_v, scan.max_v, (long long)(st1 - st0));
+            if (scan.n_bad) {
+                n_nan++;
+            }
+        }
+        model_manager.reset();
+        runner.reset();
+        ggml_backend_free(backend);
+        return n_nan == 0 ? 0 : 2;
     }
 
     std::vector<int> capture_blocks = {0, 1, 20, 39};
