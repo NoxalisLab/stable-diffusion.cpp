@@ -16,8 +16,10 @@ Diffusion model(SD,Flux,Wan,...) inference in pure C/C++
 > and end-to-end `-M vid_gen --ref-audio voice.wav --init-img face.png`.
 > Every stage is verified numerically against the PyTorch reference
 > (per-block NRMSE gates; final output cos >= 0.9999 in f16, 0.999 in Q8_0).
-> Known issue: the full S2V graph NaNs on Metal at render size (upstream
-> ggml-metal execution bug); rendering is CPU-pinned until that is fixed.
+> Metal rendering works: the former render-size NaN was an int32 offset
+> overflow in the upstream ggml-metal kernels for tensors above 2^31
+> elements, fixed by `patches/ggml-metal-64bit-offsets.patch` (applied to
+> the pinned ggml submodule at configure time).
 > Base: upstream master-827 (97d2990), additive only.
 
 ***Note that this project is under active development. \
