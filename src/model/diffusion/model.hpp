@@ -74,6 +74,10 @@ struct WanDiffusionExtra {
     // audio encoder still runs, matching the reference "0.0 * audio_input".
     const sd::Tensor<float>* s2v_ref_latent  = nullptr;
     const sd::Tensor<float>* s2v_audio_input = nullptr;
+    // 19 latent frames of motion history from the previous segment (FramePack
+    // input). Null on the first segment: the reference drops motion tokens
+    // there (drop_first_motion), and the DiT runs with drop_motion=true.
+    const sd::Tensor<float>* s2v_motion_latents = nullptr;
 };
 
 struct HiDreamO1DiffusionExtra {

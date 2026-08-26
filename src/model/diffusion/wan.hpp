@@ -1704,9 +1704,10 @@ namespace WAN {
         }
 
         // One denoising step of the S2V sampling loop, driven by the generic
-        // sampler through DiffusionParams. Single segment only: no motion
-        // history (drop_motion, the reference first-clip semantics) and zero
-        // pose conditioning (the reference passes zeros when no pose video).
+        // sampler through DiffusionParams. Without motion latents this is the
+        // reference first-clip semantics (drop_motion); segments after the
+        // first pass the previous segment's 19 latent frames of history. Pose
+        // conditioning is zero (the reference passes zeros when no pose video).
         sd::Tensor<float> compute_s2v_step(int n_threads,
                                            const DiffusionParams& diffusion_params,
                                            const WanDiffusionExtra* extra) {
@@ -1749,15 +1750,17 @@ namespace WAN {
 
             sd::Tensor<float> cond_states = sd::zeros<float>({x.shape()[0], x.shape()[1], x.shape()[2], config.cond_dim});
 
+            bool has_motion = extra->s2v_motion_latents != nullptr &&
+                              !extra->s2v_motion_latents->empty();
             auto out = compute_s2v(n_threads,
                                    x,
                                    timestep,
                                    context,
                                    *extra->s2v_ref_latent,
-                                   sd::Tensor<float>(),
+                                   has_motion ? *extra->s2v_motion_latents : sd::Tensor<float>(),
                                    cond_states,
                                    *extra->s2v_audio_input,
-                                   /*drop_motion=*/true);
+                                   /*drop_motion=*/!has_motion);
             return restore_trailing_singleton_dims(std::move(out), x.dim());
         }
 

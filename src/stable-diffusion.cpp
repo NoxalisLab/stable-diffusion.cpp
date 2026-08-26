@@ -46,6 +46,7 @@
 #include "model/diffusion/qwen_image.hpp"
 #include "model/diffusion/unet.hpp"
 #include "model/diffusion/wan.hpp"
+#include "model/diffusion/wan_s2v_plan.hpp"
 #include "model/diffusion/z_image.hpp"
 #include "model/upscaler/esrgan.hpp"
 #include "model/upscaler/ltx_latent_upscaler.hpp"
@@ -2558,7 +2559,8 @@ public:
                              int audio_length,
                              float frame_rate,
                              const sd_cache_params_t* cache_params,
-                             const sd::Tensor<float>& video_positions = {}) {
+                             const sd::Tensor<float>& video_positions   = {},
+                             const sd::Tensor<float>& s2v_motion_latents = {}) {
         struct RunnerDoneOnExit {
             GGMLRunner* runner = nullptr;
             ~RunnerDoneOnExit() {
@@ -2769,8 +2771,9 @@ public:
                     WanDiffusionExtra wan_extra{vace_context.empty() ? nullptr : &vace_context,
                                                 vace_strength};
                     if (version == VERSION_WAN2_2_S2V) {
-                        wan_extra.s2v_ref_latent  = condition.c_ref_images.empty() ? nullptr : &condition.c_ref_images[0];
-                        wan_extra.s2v_audio_input = condition.c_ref_audios.empty() ? nullptr : &condition.c_ref_audios[0];
+                        wan_extra.s2v_ref_latent     = condition.c_ref_images.empty() ? nullptr : &condition.c_ref_images[0];
+                        wan_extra.s2v_audio_input    = condition.c_ref_audios.empty() ? nullptr : &condition.c_ref_audios[0];
+                        wan_extra.s2v_motion_latents = s2v_motion_latents.empty() ? nullptr : &s2v_motion_latents;
                     }
                     diffusion_params.extra = wan_extra;
                 } else if (sd_version_is_hunyuan_video(version)) {
@@ -4442,6 +4445,10 @@ struct ImageGenerationLatents {
     int64_t video_conditioning_frame_count = 0;
     int64_t video_target_frame_count       = 0;
     int audio_length                       = 0;
+    // Wan2.2-S2V: audio length in 30 Hz frames and the number of
+    // autoregressive segments derived from it (reference num_repeat).
+    int64_t s2v_t30      = 0;
+    int s2v_num_segments = 1;
 };
 
 static float ltxv_latent_corner_to_pixel_frame(int64_t corner_index,
@@ -6548,11 +6555,11 @@ static std::optional<ImageGenerationLatents> prepare_video_generation_latents(sd
 
         // Reference pipeline constants (wan/configs/wan_s2v_14B.py): 73 pixel
         // motion frames = 19 latent frames of history, absent on the first
-        // (and here only) segment but still part of the frame arithmetic.
-        const int motion_frames_pix = 73;
-        const int motion_lat_frames = 19;
-        const int wav2vec_fps       = 50;   // wav2vec2 conv stride 320 at 16 kHz
-        const int audio_native_fps  = 30;   // AudioEncoder.video_rate
+        // segment but still part of the frame arithmetic.
+        const int motion_frames_pix = wan_s2v::MOTION_FRAMES_PIX;
+        const int motion_lat_frames = wan_s2v::MOTION_LAT_FRAMES;
+        const int wav2vec_fps       = wan_s2v::WAV2VEC_FPS;
+        const int audio_native_fps  = wan_s2v::AUDIO_NATIVE_FPS;
         int t_len                   = (request->frames + 3 + motion_frames_pix) / 4 - motion_lat_frames;
         if (t_len < 1) {
             LOG_ERROR("Wan2.2-S2V needs at least 5 video frames (got %d)", request->frames);
@@ -6620,26 +6627,28 @@ static std::optional<ImageGenerationLatents> prepare_video_generation_latents(sd
         // linear_interpolation 50 -> 30 Hz (align_corners=True), then the
         // one-index-per-video-frame bucket of get_audio_embed_bucket_fps
         // (m = 0, fixed_start = 0); zeros past the end of the audio.
-        int64_t t30 = static_cast<int64_t>(static_cast<double>(t_wav) / wav2vec_fps * audio_native_fps);
+        int64_t t30 = wan_s2v::audio_frames_at_30hz(t_wav);
         if (t30 < 1) {
             LOG_ERROR("Wan2.2-S2V reference audio is too short");
             return std::nullopt;
         }
-        double bucket_scale = static_cast<double>(audio_native_fps) / request->fps;
-        int num_segments    = static_cast<int>(t30 / (request->frames * bucket_scale)) + 1;
-        if (num_segments > 1) {
-            LOG_ERROR("Wan2.2-S2V: the reference audio spans %d segments of %d frames; "
-                      "multi-segment autoregressive generation is not implemented — "
-                      "use audio no longer than %.2f s at %d fps (or raise --video-frames)",
-                      num_segments,
-                      request->frames,
-                      static_cast<double>(request->frames) / request->fps,
-                      request->fps);
-            return std::nullopt;
+        double bucket_scale       = static_cast<double>(audio_native_fps) / request->fps;
+        wan_s2v::Plan segment_plan = wan_s2v::plan_segments(t30, request->frames, request->fps);
+        latents.s2v_t30           = t30;
+        latents.s2v_num_segments  = segment_plan.num_segments;
+        if (segment_plan.num_segments > 1) {
+            LOG_INFO("Wan2.2-S2V: audio spans %d autoregressive segments of %d frames "
+                     "(%d output frames total)",
+                     segment_plan.num_segments,
+                     request->frames,
+                     segment_plan.total_frames);
         }
 
-        sd::Tensor<float> audio_feat = sd::zeros<float>({request->frames, audio_dim, num_layers});
-        for (int64_t frame = 0; frame < request->frames; ++frame) {
+        // The bucket covers every segment (reference bucket_num =
+        // min_batch_num * batch_frames); segments slice rows [r*frames, (r+1)*frames).
+        const int64_t bucket_rows    = static_cast<int64_t>(segment_plan.num_segments) * request->frames;
+        sd::Tensor<float> audio_feat = sd::zeros<float>({bucket_rows, audio_dim, num_layers});
+        for (int64_t frame = 0; frame < bucket_rows; ++frame) {
             int64_t bi = static_cast<int64_t>(std::llround(static_cast<double>(frame) * bucket_scale));
             if (bi >= t30) {
                 continue;  // zero embedding past the end of the audio
@@ -6764,8 +6773,7 @@ static ImageGenerationEmbeds prepare_video_generation_embeds(sd_ctx_t* sd_ctx,
 static sd_image_t* decode_video_outputs(sd_ctx_t* sd_ctx,
                                         const GenerationRequest& request,
                                         const sd::Tensor<float>& final_latent,
-                                        int* num_frames_out,
-                                        int64_t drop_head_frames = 0) {
+                                        int* num_frames_out) {
     if (final_latent.empty()) {
         LOG_ERROR("no latent video to decode");
         return nullptr;
@@ -6798,9 +6806,6 @@ static sd_image_t* decode_video_outputs(sd_ctx_t* sd_ctx,
               (int)vid.shape()[1],
               (int)vid.shape()[2],
               (int)vid.shape()[3]);
-    if (drop_head_frames > 0 && vid.shape()[2] > drop_head_frames) {
-        vid = sd::ops::slice(vid, 2, drop_head_frames, vid.shape()[2]);
-    }
     if (request.frames > 0 &&
         vid.shape()[2] > request.frames) {
         vid = sd::ops::slice(vid, 2, 0, request.frames);
@@ -7050,6 +7055,230 @@ static bool generate_animatediff_video(sd_ctx_t* sd_ctx,
     return ok;
 }
 
+// Wan2.2-S2V autoregressive segment loop (wan/speech2video.py generate):
+// each segment denoises lat_target_frames of fresh noise conditioned on the
+// reference image, its audio slice and — from the second segment on — the 19
+// latent frames re-encoded from the previous segment's last 73 pixel frames.
+// Segments are VAE-decoded with their warm-up prefix (reference latent for
+// the first clip, motion latents afterwards) and concatenated in pixel space.
+static bool generate_wan_s2v_video(sd_ctx_t* sd_ctx,
+                                   const sd_vid_gen_params_t* sd_vid_gen_params,
+                                   const GenerationRequest& request,
+                                   const SamplePlan& plan,
+                                   ImageGenerationLatents& latents,
+                                   ImageGenerationEmbeds& embeds,
+                                   sd_image_t** frames_out,
+                                   int* num_frames_out,
+                                   sd_audio_t** audio_out,
+                                   int64_t t0) {
+    const RefImageParams ref_image_params;
+    const int W = request.width / request.vae_scale_factor;
+    const int H = request.height / request.vae_scale_factor;
+    const int T = static_cast<int>(latents.init_latent.shape()[2]);
+
+    wan_s2v::Plan segment_plan = wan_s2v::plan_segments(latents.s2v_t30, request.frames, request.fps);
+    GGML_ASSERT(segment_plan.num_segments == latents.s2v_num_segments);
+    const auto& full_audio = latents.reference_audio_latents[0];
+    GGML_ASSERT(full_audio.shape()[0] ==
+                static_cast<int64_t>(segment_plan.num_segments) * request.frames);
+    if (plan.high_noise_sample_steps > 0) {
+        LOG_WARN("Wan2.2-S2V has a single DiT; ignoring the high-noise sampling phase");
+    }
+
+    int64_t latent_start = ggml_time_ms();
+    sd::Tensor<float> video;          // pixel space [0, 1], {W, H, T, C, 1}
+    sd::Tensor<float> motion_pixels;  // rolling 73-frame buffer, pixel space
+    sd::Tensor<float> motion_latent;  // 19 latent frames; empty on segment 0
+
+    for (const auto& segment : segment_plan.segments) {
+        if (sd_ctx->sd->get_cancel_flag() == SD_CANCEL_ALL) {
+            LOG_ERROR("cancelling generation before S2V segment %d", segment.index);
+            return false;
+        }
+        // Segments after the first swap in their audio slice; a single
+        // segment keeps the tensors prepared by the embeds step untouched.
+        if (segment_plan.num_segments > 1) {
+            embeds.cond.c_ref_audios.assign(
+                1, sd::ops::slice(full_audio, 0, segment.audio_lo, segment.audio_hi));
+            if (request.use_uncond) {
+                // reference arg_null: "audio_input": 0.0 * audio_input
+                embeds.uncond.c_ref_audios.assign(
+                    1, sd::zeros<float>(embeds.cond.c_ref_audios[0].shape()));
+            }
+        }
+
+        // Fresh per-segment noise, drawn from the engine RNG stream (the
+        // reference reseeds a generator with seed + r; here the seeded stream
+        // simply continues, keeping the single-segment case bit-identical).
+        sd::Tensor<float> noise = sd::Tensor<float>::randn_like(latents.init_latent, sd_ctx->sd->rng);
+
+        LOG_DEBUG("sample(S2V segment %d/%d) %dx%dx%d",
+                  segment.index + 1, segment_plan.num_segments, W, H, T);
+        int64_t sampling_start       = ggml_time_ms();
+        sd::Tensor<float> seg_latent = sd_ctx->sd->sample(sd_ctx->sd->diffusion_model,
+                                                          true,
+                                                          latents.init_latent,
+                                                          std::move(noise),
+                                                          embeds.cond,
+                                                          request.use_uncond ? embeds.uncond : SDCondition(),
+                                                          embeds.img_uncond,
+                                                          sd::Tensor<float>(),
+                                                          0.f,
+                                                          sd_vid_gen_params->sample_params.guidance,
+                                                          plan.eta,
+                                                          sd_vid_gen_params->sample_params.shifted_timestep,
+                                                          plan.sample_method,
+                                                          sd_ctx->sd->is_flow_denoiser(),
+                                                          plan.extra_sample_args,
+                                                          plan.sigmas,
+                                                          std::vector<sd::Tensor<float>>{},
+                                                          ref_image_params,
+                                                          latents.denoise_mask,
+                                                          latents.vace_context,
+                                                          request.vace_strength,
+                                                          latents.audio_length,
+                                                          static_cast<float>(request.fps),
+                                                          request.cache_params,
+                                                          latents.video_positions,
+                                                          motion_latent);
+        int64_t sampling_end         = ggml_time_ms();
+        if (seg_latent.empty()) {
+            LOG_ERROR("sampling(S2V segment %d) failed after %.2fs",
+                      segment.index, (sampling_end - sampling_start) * 1.0f / 1000);
+            return false;
+        }
+        LOG_INFO("sampling(S2V segment %d/%d) completed, taking %.2fs",
+                 segment.index + 1, segment_plan.num_segments,
+                 (sampling_end - sampling_start) * 1.0f / 1000);
+
+        // verification stats of the pre-VAE latent (informative gate)
+        double latent_mean = 0.0;
+        for (int64_t i = 0; i < seg_latent.numel(); ++i) {
+            latent_mean += seg_latent[i];
+        }
+        latent_mean /= seg_latent.numel();
+        double latent_var = 0.0;
+        for (int64_t i = 0; i < seg_latent.numel(); ++i) {
+            double d = seg_latent[i] - latent_mean;
+            latent_var += d * d;
+        }
+        latent_var /= seg_latent.numel();
+        LOG_INFO("S2V segment %d pre-VAE latent: mean %.6f, std %.6f, numel %" PRId64,
+                 segment.index, latent_mean, std::sqrt(latent_var), seg_latent.numel());
+
+        if (sd_ctx->sd->get_cancel_flag() == SD_CANCEL_ALL) {
+            LOG_ERROR("cancelling generation before S2V segment %d decode", segment.index);
+            return false;
+        }
+        // Causal-VAE warm-up prefix: the reference latent on the first clip,
+        // the motion latents afterwards (speech2video.py decode handling).
+        sd::Tensor<float> decode_latent = segment.drop_motion
+                                              ? sd::ops::concat(latents.ref_latents[0], seg_latent, 2)
+                                              : sd::ops::concat(motion_latent, seg_latent, 2);
+        GGML_ASSERT(decode_latent.shape()[2] == segment.decode_lat_frames);
+        int64_t decode_start  = ggml_time_ms();
+        sd::Tensor<float> pix = sd_ctx->sd->decode_first_stage(decode_latent, true);
+        int64_t decode_end    = ggml_time_ms();
+        if (pix.empty()) {
+            LOG_ERROR("decode_first_stage failed for S2V segment %d", segment.index);
+            return false;
+        }
+        LOG_INFO("decode_first_stage(S2V segment %d) completed, taking %.2fs",
+                 segment.index, (decode_end - decode_start) * 1.0f / 1000);
+        GGML_ASSERT(pix.shape()[2] == segment.decoded_frames);
+        // image[:, :, -infer_frames:], then image[:, :, 3:] on the first clip
+        int64_t keep_lo = std::max<int64_t>(0, pix.shape()[2] - request.frames);
+        pix             = sd::ops::slice(pix, 2, keep_lo, pix.shape()[2]);
+        if (segment.drop_motion) {
+            pix = sd::ops::slice(pix, 2, 3, pix.shape()[2]);
+        }
+        GGML_ASSERT(pix.shape()[2] == segment.emitted_frames);
+
+        if (segment.index + 1 < segment_plan.num_segments) {
+            // Roll the 73-pixel-frame motion buffer (initialized to the
+            // reference's zero pixels: 0.5 in the engine's [0, 1] range) and
+            // re-encode it as the next segment's motion latents.
+            if (motion_pixels.empty()) {
+                motion_pixels = sd::full<float>({pix.shape()[0],
+                                                 pix.shape()[1],
+                                                 wan_s2v::MOTION_FRAMES_PIX,
+                                                 pix.shape()[3],
+                                                 pix.shape()[4]},
+                                                0.5f);
+            }
+            int64_t overlap = std::min<int64_t>(wan_s2v::MOTION_FRAMES_PIX, pix.shape()[2]);
+            auto tail       = sd::ops::slice(pix, 2, pix.shape()[2] - overlap, pix.shape()[2]);
+            motion_pixels   = overlap >= wan_s2v::MOTION_FRAMES_PIX
+                                  ? std::move(tail)
+                                  : sd::ops::concat(
+                                        sd::ops::slice(motion_pixels, 2, overlap, motion_pixels.shape()[2]),
+                                        tail, 2);
+            int64_t encode_start = ggml_time_ms();
+            motion_latent        = sd_ctx->sd->encode_first_stage(motion_pixels);
+            int64_t encode_end   = ggml_time_ms();
+            if (motion_latent.empty()) {
+                LOG_ERROR("encode_first_stage failed for the S2V motion buffer after segment %d",
+                          segment.index);
+                return false;
+            }
+            LOG_INFO("encode_first_stage(S2V motion buffer) completed, taking %.2fs",
+                     (encode_end - encode_start) * 1.0f / 1000);
+            GGML_ASSERT(motion_latent.shape()[2] == wan_s2v::MOTION_LAT_FRAMES);
+        }
+
+        video = video.empty() ? std::move(pix) : sd::ops::concat(video, pix, 2);
+    }
+    GGML_ASSERT(video.shape()[2] == segment_plan.total_frames);
+    int64_t latent_end = ggml_time_ms();
+    LOG_INFO("generating latent video completed, taking %.2fs", (latent_end - latent_start) * 1.0f / 1000);
+
+    // pass the driving audio through so the muxed video has its soundtrack
+    sd_audio_t* generated_audio = nullptr;
+    if (sd_vid_gen_params->ref_audios_count == 1 &&
+        sd_vid_gen_params->ref_audios[0].data != nullptr) {
+        const sd_audio_t& src = sd_vid_gen_params->ref_audios[0];
+        sd_audio_t* copy      = (sd_audio_t*)malloc(sizeof(sd_audio_t));
+        if (copy != nullptr) {
+            *copy               = src;
+            size_t sample_bytes = static_cast<size_t>(src.sample_count) * src.channels * sizeof(float);
+            copy->data          = (float*)malloc(sample_bytes);
+            if (copy->data != nullptr) {
+                memcpy(copy->data, src.data, sample_bytes);
+                generated_audio = copy;
+            } else {
+                free(copy);
+            }
+        }
+    }
+
+    sd_image_t* result_images = (sd_image_t*)calloc(video.shape()[2], sizeof(sd_image_t));
+    if (result_images == nullptr) {
+        free_sd_audio(generated_audio);
+        return false;
+    }
+    for (int64_t i = 0; i < video.shape()[2]; i++) {
+        result_images[i] = tensor_to_sd_image(video, static_cast<int>(i));
+    }
+    if (num_frames_out != nullptr) {
+        *num_frames_out = static_cast<int>(video.shape()[2]);
+    }
+
+    sd_ctx->sd->lora_stat();
+    int64_t t1 = ggml_time_ms();
+    LOG_INFO("generate_video completed in %.2fs", (t1 - t0) * 1.0f / 1000);
+    if (frames_out != nullptr) {
+        *frames_out = result_images;
+    } else {
+        free_sd_images(result_images, static_cast<int>(video.shape()[2]));
+    }
+    if (audio_out != nullptr) {
+        *audio_out = generated_audio;
+    } else {
+        free_sd_audio(generated_audio);
+    }
+    return true;
+}
+
 SD_API bool generate_video(sd_ctx_t* sd_ctx,
                            const sd_vid_gen_params_t* sd_vid_gen_params,
                            sd_image_t** frames_out,
@@ -7126,6 +7355,19 @@ SD_API bool generate_video(sd_ctx_t* sd_ctx,
                  request.width,
                  request.height,
                  request.frames);
+    }
+
+    if (sd_ctx->sd->version == VERSION_WAN2_2_S2V && !latents.ref_latents.empty()) {
+        return generate_wan_s2v_video(sd_ctx,
+                                      sd_vid_gen_params,
+                                      request,
+                                      plan,
+                                      latents,
+                                      embeds,
+                                      frames_out,
+                                      num_frames_out,
+                                      audio_out,
+                                      t0);
     }
 
     int64_t latent_start = ggml_time_ms();
@@ -7414,49 +7656,7 @@ SD_API bool generate_video(sd_ctx_t* sd_ctx,
         free_sd_audio(generated_audio);
         return false;
     }
-    if (sd_ctx->sd->version == VERSION_WAN2_2_S2V &&
-        sd_vid_gen_params->ref_audios_count == 1 &&
-        sd_vid_gen_params->ref_audios[0].data != nullptr) {
-        // pass the driving audio through so the muxed video has its soundtrack
-        const sd_audio_t& src = sd_vid_gen_params->ref_audios[0];
-        sd_audio_t* copy      = (sd_audio_t*)malloc(sizeof(sd_audio_t));
-        if (copy != nullptr) {
-            *copy               = src;
-            size_t sample_bytes = static_cast<size_t>(src.sample_count) * src.channels * sizeof(float);
-            copy->data          = (float*)malloc(sample_bytes);
-            if (copy->data != nullptr) {
-                memcpy(copy->data, src.data, sample_bytes);
-                generated_audio = copy;
-            } else {
-                free(copy);
-            }
-        }
-    }
-
-    int64_t drop_head_frames = 0;
-    if (sd_ctx->sd->version == VERSION_WAN2_2_S2V && !latents.ref_latents.empty()) {
-        // verification stats of the pre-VAE latent (informative gate)
-        double latent_mean = 0.0;
-        for (int64_t i = 0; i < final_latent.numel(); ++i) {
-            latent_mean += final_latent[i];
-        }
-        latent_mean /= final_latent.numel();
-        double latent_var = 0.0;
-        for (int64_t i = 0; i < final_latent.numel(); ++i) {
-            double d = final_latent[i] - latent_mean;
-            latent_var += d * d;
-        }
-        latent_var /= final_latent.numel();
-        LOG_INFO("S2V final pre-VAE latent: mean %.6f, std %.6f, numel %" PRId64,
-                 latent_mean,
-                 std::sqrt(latent_var),
-                 final_latent.numel());
-        // first-segment decode of the reference: prefix the reference-image
-        // latent for the causal VAE warm-up, then drop the first 3 frames
-        final_latent     = sd::ops::concat(latents.ref_latents[0], final_latent, 2);
-        drop_head_frames = 3;
-    }
-    auto result = decode_video_outputs(sd_ctx, latent_upscale_enabled ? hires_request : request, final_latent, num_frames_out, drop_head_frames);
+    auto result = decode_video_outputs(sd_ctx, latent_upscale_enabled ? hires_request : request, final_latent, num_frames_out);
     if (result == nullptr) {
         free_sd_audio(generated_audio);
         return false;

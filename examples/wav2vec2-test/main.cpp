@@ -16,6 +16,7 @@
 
 #include "core/ggml_extend.hpp"
 #include "model/audio/wav2vec2.hpp"
+#include "model/diffusion/wan_s2v_plan.hpp"
 #include "model_manager.h"
 #include "stable-diffusion.h"
 
@@ -145,8 +146,50 @@ namespace {
 
     void print_usage(const char* argv0) {
         fprintf(stderr,
-                "usage: %s --model <wav2vec2.gguf> --wav <16k mono pcm16 wav> --out <dir> [--threads N]\n",
-                argv0);
+                "usage: %s --model <wav2vec2.gguf> --wav <16k mono pcm16 wav> --out <dir> [--threads N]\n"
+                "   or: %s --model <wav2vec2.gguf> --wav <wav> --segment-plan FRAMESxFPS "
+                "[--segment-plan FRAMESxFPS ...]\n"
+                "  --segment-plan prints the Wan2.2-S2V autoregressive segment plan the\n"
+                "  engine derives from this WAV (the gate compares it with the reference\n"
+                "  plan computed by the wan package for the same WAV).\n",
+                argv0, argv0);
+    }
+
+    // FRAMESxFPS, e.g. 17x16
+    bool parse_plan_config(const char* s, std::pair<int, int>& out) {
+        char* end  = nullptr;
+        long f     = strtol(s, &end, 10);
+        if (end == s || *end != 'x') {
+            return false;
+        }
+        s          = end + 1;
+        long fps   = strtol(s, &end, 10);
+        if (end == s || *end != '\0' || f <= 0 || fps <= 0) {
+            return false;
+        }
+        out = {static_cast<int>(f), static_cast<int>(fps)};
+        return true;
+    }
+
+    void print_segment_plan(int64_t t_wav, int frames, int fps) {
+        int64_t t30       = wan_s2v::audio_frames_at_30hz(t_wav);
+        wan_s2v::Plan plan = wan_s2v::plan_segments(t30, frames, fps);
+        printf("plan t_wav=%lld t30=%lld frames=%d fps=%d num_segments=%d t_len=%d total_frames=%d\n",
+               (long long)t_wav, (long long)plan.t30, plan.frames, plan.fps,
+               plan.num_segments, plan.t_len, plan.total_frames);
+        for (const auto& seg : plan.segments) {
+            printf("seg %d: audio=[%lld,%lld) drop_motion=%d decode_lat=%d decoded=%d "
+                   "emitted=%d global=[%d,%d)",
+                   seg.index, (long long)seg.audio_lo, (long long)seg.audio_hi,
+                   seg.drop_motion ? 1 : 0, seg.decode_lat_frames, seg.decoded_frames,
+                   seg.emitted_frames, seg.emitted_lo, seg.emitted_hi);
+            if (seg.index > 0) {
+                printf(" motion_lat=%d motion_pix=%d motion_gray_pad=%d motion_src=[%d,%d)",
+                       wan_s2v::MOTION_LAT_FRAMES, wan_s2v::MOTION_FRAMES_PIX,
+                       seg.motion_gray_pad, seg.motion_src_lo, seg.motion_src_hi);
+            }
+            printf("\n");
+        }
     }
 
 }  // namespace
@@ -155,6 +198,7 @@ int main(int argc, char** argv) {
     std::string model_path, wav_path, out_dir;
     std::string backend_name = "cpu";
     int n_threads            = 4;
+    std::vector<std::pair<int, int>> plan_configs;
     for (int i = 1; i < argc; i++) {
         std::string arg = argv[i];
         auto next       = [&]() -> const char* {
@@ -174,12 +218,19 @@ int main(int argc, char** argv) {
             n_threads = atoi(next());
         } else if (arg == "--backend") {
             backend_name = next();
+        } else if (arg == "--segment-plan") {
+            std::pair<int, int> cfg;
+            if (!parse_plan_config(next(), cfg)) {
+                fprintf(stderr, "error: --segment-plan expects FRAMESxFPS (e.g. 17x16)\n");
+                return 1;
+            }
+            plan_configs.push_back(cfg);
         } else {
             print_usage(argv[0]);
             return 1;
         }
     }
-    if (model_path.empty() || wav_path.empty() || out_dir.empty()) {
+    if (model_path.empty() || wav_path.empty() || (out_dir.empty() && plan_configs.empty())) {
         print_usage(argv[0]);
         return 1;
     }
@@ -254,10 +305,25 @@ int main(int argc, char** argv) {
 
     sd::Tensor<float> waveform({static_cast<int64_t>(samples.size())},
                                std::vector<float>(samples.begin(), samples.end()));
-    auto stacked = runner->encode(n_threads, waveform, /*capture_control_points=*/true);
+    auto stacked = runner->encode(n_threads, waveform, /*capture_control_points=*/out_dir.empty() ? false : true);
     if (stacked.empty()) {
         fprintf(stderr, "error: encode failed\n");
         return 1;
+    }
+
+    if (!plan_configs.empty()) {
+        // stacked is {1024, T_50Hz, 25}: shape[1] is the wav2vec2 frame count
+        // the engine pipeline derives its segment plan from.
+        int64_t t_wav = stacked.shape().size() > 1 ? stacked.shape()[1] : 1;
+        for (const auto& cfg : plan_configs) {
+            print_segment_plan(t_wav, cfg.first, cfg.second);
+        }
+        if (out_dir.empty()) {
+            model_manager.reset();
+            runner.reset();
+            ggml_backend_free(backend);
+            return 0;
+        }
     }
 
     std::vector<std::string> names;
