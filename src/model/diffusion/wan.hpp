@@ -1723,6 +1723,25 @@ namespace WAN {
             int64_t text_dim          = raw_context.shape()[0];
             int64_t n_rows            = raw_context.numel() / text_dim;
             sd::Tensor<float> context = raw_context;
+            // An all-zero context means the text encoder never ran - a Wan
+            // invocation without --t5xxl loads, renders, and silently ignores
+            // the prompt (the output collapses onto the reference image).
+            // Diagnosed at the cost of a long bisection; say it out loud.
+            {
+                bool all_zero = true;
+                for (int64_t i = 0; i < raw_context.numel(); ++i) {
+                    if (raw_context[i] != 0.0f) {
+                        all_zero = false;
+                        break;
+                    }
+                }
+                if (all_zero) {
+                    LOG_WARN(
+                        "S2V text context is all zeros: the prompt is not "
+                        "reaching the model. Is --t5xxl (umt5-xxl encoder) "
+                        "missing from the invocation?");
+                }
+            }
             if (n_rows < config.text_len) {
                 context = sd::zeros<float>({text_dim, config.text_len, 1});
                 std::copy_n(raw_context.data(), static_cast<size_t>(n_rows * text_dim), context.data());
