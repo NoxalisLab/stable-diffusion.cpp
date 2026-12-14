@@ -1,0 +1,46 @@
+# version: 0.0.0
+
+var {
+{{variables}}
+}
+
+{% include "video_helpers" %}
+
+# Wan2.2-S2V reference pipeline (wan/speech2video.py generate): the driving
+# audio is split into autoregressive segments of seg_frames video frames; every
+# segment after the first is conditioned on FramePack motion latents re-encoded
+# from the last 73 generated pixel frames. The segment code is generated from
+# the segment plan (src/model/diffusion/wan_s2v_plan.hpp).
+fn main({{inputs}}) {
+    base_model = load_dit(model_path{{model_options}})
+    base_text = load_text_encoder(text_path{{text_options}})
+    vae = {{vae_loader}}(vae_path{{vae_options}})
+{{loras}}
+    model = {{patched_model}}
+    text = {{patched_text}}
+    encode_rng = make_rng(rng_type, seed = seed)
+    # lat_target_frames of the reference pipeline: (frames + 3 + 73) / 4 - 19
+    base = tensor::zeros(latent_shape(vae, width = width, height = height, frames = seg_latent_frames * 4 - 3))
+    first_frame_pixels = tensor::unsqueeze(image::to_f32(fit_canvas(first_frame, width, height, mode = "nearest"), channels = 3), axis = 2)
+    reference_video = vae_to_dit_latents(vae, vae_encode(vae, first_frame_pixels, rng = encode_rng{{vae_run_options}}))
+    reference_shape = tensor::shape(reference_video)
+    reference_latent = tensor::reshape(reference_video, reference_shape[:4])
+    audio_encoder = load_audio_encoder(audio_encoder_path{{audio_encoder_options}})
+    speech = encode_audio(audio_encoder, driving_audio, sample_rate = sample_rate)
+    positive_text = encode_prompt(text, prompt, width = width, height = height{{prompt_options}})
+{% if flags.encode_negative %}
+    negative_text = encode_prompt(text, negative_prompt, width = width, height = height{{negative_prompt_options}})
+{% else %}
+    negative_text = positive_text
+{% endif %}
+    positive = positive_text
+    negative = negative_text
+    rng = encode_rng
+{% if flags.shared_rng %}
+    sampler_rng = rng
+{% else %}
+    sampler_rng = make_rng(sampler_rng_type, seed = seed)
+{% endif %}
+{{s2v_segments}}
+    return {video = {frames = {{s2v_video}}, fps_num = fps, fps_den = 1}, latent = {{s2v_latent}}, audio = {samples = driving_audio, sample_rate = sample_rate}}
+}

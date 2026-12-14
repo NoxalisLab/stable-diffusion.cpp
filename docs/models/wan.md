@@ -561,16 +561,23 @@ Notes:
   `wav2vec2-large-xlsr-53-f16.gguf` export (`audio_encoders.wav2vec2.` tensor
   prefix, weight-normalized positional conv folded into `conv.weight`).
 - `--audio` (alias `--ref-audio`) accepts a WAV file; it is downmixed to mono and resampled to 16 kHz
-  internally. Audio longer than the video is truncated, video longer than the
-  audio is padded with silence. Pick `--video-frames` to match the audio:
-  roughly `audio_seconds * 16` frames, capped at one chunk (77-81 frames,
-  ~5 s at the model's 16 fps). 33, 77 and 81 map to clean latent frame counts.
+  internally.
 - S2V always uses 16 fps. Other requested frame rates are automatically
   changed to 16 with a warning, including the CLI and server video output.
   `generate_video()` returns the actual frame rate through `fps_out`; C API
   callers should use that value when encoding the output video.
-- One generation covers the first S2V chunk window (`--video-frames` frames).
-  Long-video chunked extend mode is not implemented yet.
+- With a reference image, the CLI follows the reference pipeline
+  (`wan/speech2video.py`): the whole audio track is split into autoregressive
+  segments of `--video-frames` frames each (80 in the reference config; any
+  `4k` or `4k+1` value works), and every segment after the first is
+  conditioned on FramePack motion latents re-encoded from the last 73
+  generated frames. The segment count is `int(audio_frames_30hz /
+  (frames * 30 / 16)) + 1`; the first segment emits `frames - 3` frames, the
+  following ones `frames`. For example a 7 s clip with `--video-frames 17`
+  gives 7 segments and 116 frames. The output video carries the full driving
+  audio. Generation time grows linearly with the segment count.
+- The DGL template [`wan2-2-s2v-14b.dgl`](../../dgl-templates/wan/wan2-2-s2v-14b.dgl)
+  renders a single clip without motion history.
 - Speed: the lightx2v lightning LoRA works with S2V at 4 steps and
   `--cfg-scale 1.0`. Use the **low_noise** variant;
   the high_noise variant produces artifacts on S2V:

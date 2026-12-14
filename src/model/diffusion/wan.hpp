@@ -14,6 +14,7 @@
 #include "model/common/rope.hpp"
 #include "model/diffusion/flux.hpp"
 #include "model/diffusion/model.hpp"
+#include "model/diffusion/wan_s2v_plan.hpp"
 #include "model_loader.h"
 
 namespace WAN {
@@ -309,6 +310,17 @@ namespace WAN {
         return x;
     }
 
+    // Exact tanh-GELU. ggml_gelu quantizes its input to f16 through a lookup
+    // table; that ~5e-4 relative error, applied to every FFN of 40 blocks,
+    // accumulates past the S2V verification budget of the reference-pipeline
+    // port, so that path composes it from exact primitives.
+    static ggml_tensor* gelu_tanh_exact(ggml_context* ctx, ggml_tensor* x) {
+        auto t  = ggml_add(ctx, x, ggml_scale(ctx, ggml_mul(ctx, ggml_mul(ctx, x, x), x), 0.044715f));
+        t       = ggml_tanh(ctx, ggml_scale(ctx, t, 0.7978845608028654f));  // sqrt(2/pi)
+        auto hx = ggml_scale(ctx, x, 0.5f);
+        return ggml_add(ctx, hx, ggml_mul(ctx, hx, t));  // 0.5*x*(1 + tanh(...))
+    }
+
     class WanAttentionBlock : public GGMLBlock {
     protected:
         int64_t dim;
@@ -390,6 +402,65 @@ namespace WAN {
             y = ffn_2->forward(ctx, y);
 
             x = ggml_add(ctx->ggml_ctx, x, modulate_mul(ctx->ggml_ctx, y, es[5]));
+
+            return x;
+        }
+
+        // WanS2VAttentionBlock (reference-pipeline S2V): same weights, but the
+        // adaLN modulation is applied per segment: tokens [0, seg_idx) (the
+        // noisy video) get the timestep-t terms, tokens [seg_idx, L)
+        // (reference/motion, zero_timestep=True) the t=0 ones.
+        // e_video / e_zero: ne [dim, 6, 1].
+        ggml_tensor* forward_s2v(GGMLRunnerContext* ctx,
+                                 ggml_tensor* x,
+                                 ggml_tensor* e_video,
+                                 ggml_tensor* e_zero,
+                                 int64_t seg_idx,
+                                 ggml_tensor* pe,
+                                 ggml_tensor* context) {
+            auto gg         = ctx->ggml_ctx;
+            auto modulation = params["modulation"];  // ne [dim, 6, 1]
+            auto ea         = ggml_ext_chunk(ctx, ggml_add(gg, e_video, modulation), 6, 1);  // 6 x [dim, 1, 1]
+            auto eb         = ggml_ext_chunk(ctx, ggml_add(gg, e_zero, modulation), 6, 1);
+            int64_t L       = x->ne[1];
+
+            auto seg_scale_shift = [&](ggml_tensor* t, ggml_tensor* sa, ggml_tensor* ba, ggml_tensor* sb, ggml_tensor* bb) {
+                auto p0 = ggml_ext_slice(ctx, t, 1, 0, seg_idx);
+                auto p1 = ggml_ext_slice(ctx, t, 1, seg_idx, L);
+                p0      = ggml_add(gg, ggml_add(gg, p0, ggml_mul(gg, p0, sa)), ba);  // p0 * (1 + s) + b
+                p1      = ggml_add(gg, ggml_add(gg, p1, ggml_mul(gg, p1, sb)), bb);
+                return ggml_concat(gg, p0, p1, 1);
+            };
+            auto seg_gate = [&](ggml_tensor* t, ggml_tensor* ga, ggml_tensor* gb) {
+                auto p0 = ggml_ext_slice(ctx, t, 1, 0, seg_idx);
+                auto p1 = ggml_ext_slice(ctx, t, 1, seg_idx, L);
+                return ggml_concat(gg, ggml_mul(gg, p0, ga), ggml_mul(gg, p1, gb), 1);
+            };
+
+            auto norm1      = std::dynamic_pointer_cast<LayerNorm>(blocks["norm1"]);
+            auto self_attn  = std::dynamic_pointer_cast<WanSelfAttention>(blocks["self_attn"]);
+            auto norm3      = std::dynamic_pointer_cast<UnaryBlock>(blocks["norm3"]);
+            auto cross_attn = std::dynamic_pointer_cast<WanCrossAttention>(blocks["cross_attn"]);
+            auto norm2      = std::dynamic_pointer_cast<LayerNorm>(blocks["norm2"]);
+            auto ffn_0      = std::dynamic_pointer_cast<Linear>(blocks["ffn.0"]);
+            auto ffn_2      = std::dynamic_pointer_cast<Linear>(blocks["ffn.2"]);
+
+            // self-attention
+            auto y = norm1->forward(ctx, x);
+            y      = seg_scale_shift(y, ea[1], ea[0], eb[1], eb[0]);
+            y      = self_attn->forward(ctx, y, pe);
+            x      = ggml_add(gg, x, seg_gate(y, ea[2], eb[2]));
+
+            // cross-attention (text)
+            x = ggml_add(gg, x, cross_attn->forward(ctx, norm3->forward(ctx, x), context, 0));
+
+            // ffn
+            y = norm2->forward(ctx, x);
+            y = seg_scale_shift(y, ea[4], ea[3], eb[4], eb[3]);
+            y = ffn_0->forward(ctx, y);
+            y = gelu_tanh_exact(gg, y);
+            y = ffn_2->forward(ctx, y);
+            x = ggml_add(gg, x, seg_gate(y, ea[5], eb[5]));
 
             return x;
         }
@@ -617,6 +688,13 @@ namespace WAN {
             if (config.model_type == "s2v") {
                 blocks["casual_audio_encoder"] = std::make_shared<WanCausalAudioEncoder>(config.audio_dim, config.dim, config.num_audio_token);
                 blocks["audio_injector"]       = std::make_shared<WanAudioInjector>(config.dim, config.num_heads, (int)config.audio_inject_layers.size(), config.qk_norm, config.eps);
+                // Reference-pipeline (multi-segment) S2V: FramePack motion
+                // tokenizers, finest to coarsest, and the pose patch embedding
+                // (zero pose input, i.e. its bias, added to the video tokens).
+                blocks["frame_packer.proj"]    = std::make_shared<Conv3d>(config.in_dim, config.dim, std::tuple<int, int, int>{1, 2, 2}, std::tuple<int, int, int>{1, 2, 2});
+                blocks["frame_packer.proj_2x"] = std::make_shared<Conv3d>(config.in_dim, config.dim, std::tuple<int, int, int>{2, 4, 4}, std::tuple<int, int, int>{2, 4, 4});
+                blocks["frame_packer.proj_4x"] = std::make_shared<Conv3d>(config.in_dim, config.dim, std::tuple<int, int, int>{4, 8, 8}, std::tuple<int, int, int>{4, 8, 8});
+                blocks["cond_encoder"]         = std::make_shared<Conv3d>(config.in_dim, config.dim, config.patch_size, config.patch_size);
                 for (size_t i = 0; i < config.audio_inject_layers.size(); i++) {
                     config.audio_inject_mapping[config.audio_inject_layers[i]] = (int)i;
                 }
@@ -819,6 +897,138 @@ namespace WAN {
             x = head->forward(ctx, x, e);  // [N, t_len*h_len*w_len, pt*ph*pw*out_dim]
 
             return x;
+        }
+
+        // FramePack (S2V): compress the motion history (end-aligned, zero left
+        // padding, drop_mode='padd') into tokens: buckets {1, 2, 16} latent
+        // frames from most recent to oldest, projected by proj / proj_2x /
+        // proj_4x. Token order matches the reference: post, 2x, 4x.
+        ggml_tensor* frame_pack_motion_tokens(GGMLRunnerContext* ctx, ggml_tensor* m) {
+            // m: ne [W, H, T_m, 16]
+            auto gg             = ctx->ggml_ctx;
+            const int64_t total = 19;  // sum of zip_frame_buckets {1, 2, 16}
+            int64_t T_m         = m->ne[2];
+            if (T_m > total) {
+                m = ggml_ext_slice(ctx, m, 2, T_m - total, T_m);
+            } else if (T_m < total) {
+                auto zero = ggml_ext_slice(ctx, m, 2, 0, 1);
+                zero      = ggml_scale(gg, ggml_ext_cont(ctx, zero), 0.0f);
+                zero      = ggml_repeat_4d(gg, zero, m->ne[0], m->ne[1], total - T_m, m->ne[3]);
+                m         = ggml_concat(gg, zero, m, 2);
+            }
+            auto proj    = std::dynamic_pointer_cast<Conv3d>(blocks["frame_packer.proj"]);
+            auto proj_2x = std::dynamic_pointer_cast<Conv3d>(blocks["frame_packer.proj_2x"]);
+            auto proj_4x = std::dynamic_pointer_cast<Conv3d>(blocks["frame_packer.proj_4x"]);
+
+            auto lat_4x   = ggml_ext_cont(ctx, ggml_ext_slice(ctx, m, 2, 0, 16));
+            auto lat_2x   = ggml_ext_cont(ctx, ggml_ext_slice(ctx, m, 2, 16, 18));
+            auto lat_post = ggml_ext_cont(ctx, ggml_ext_slice(ctx, m, 2, 18, 19));
+
+            auto out = ggml_concat(gg, s2v_tokens(ctx, proj->forward(ctx, lat_post)), s2v_tokens(ctx, proj_2x->forward(ctx, lat_2x)), 1);
+            return ggml_concat(gg, out, s2v_tokens(ctx, proj_4x->forward(ctx, lat_4x)), 1);
+        }
+
+        // conv3d output ne [w', h', t', dim] -> tokens ne [dim, L, 1]
+        static ggml_tensor* s2v_tokens(GGMLRunnerContext* ctx, ggml_tensor* v) {
+            v = ggml_reshape_3d(ctx->ggml_ctx, v, v->ne[0] * v->ne[1] * v->ne[2], v->ne[3], 1);
+            return ggml_ext_cont(ctx, ggml_ext_torch_permute(ctx, v, 1, 0, 2, 3));
+        }
+
+        // Reference-pipeline S2V forward (WanModel_S2V.forward of
+        // wan/modules/s2v/model_s2v.py, as ported in the NoxalisLab s2v-port
+        // branch). Token sequence: [noisy video | reference image | FramePack
+        // motion (unless dropped)]. timestep holds {t, 0}: ref/motion tokens
+        // are modulated with the t=0 embedding (zero_timestep=True).
+        ggml_tensor* forward_s2v_reference(GGMLRunnerContext* ctx,
+                                           ggml_tensor* x,               // [W, H, T, C]
+                                           ggml_tensor* timestep,        // [2] = {t, 0}
+                                           ggml_tensor* context,         // [text_dim, text_len, 1]
+                                           ggml_tensor* ref_latents,     // [W, H, 1, C]
+                                           ggml_tensor* motion_latents,  // [W, H, T_m, C] or nullptr
+                                           ggml_tensor* audio_input,     // [audio_dim, T_a, layers]
+                                           ggml_tensor* pe,
+                                           int motion_frames_pix,  // pixel-space motion frames (73)
+                                           int motion_lat_frames,  // latent motion frames (19)
+                                           bool drop_motion) {
+            auto gg = ctx->ggml_ctx;
+
+            auto patch_embedding   = std::dynamic_pointer_cast<Conv3d>(blocks["patch_embedding"]);
+            auto cond_encoder      = std::dynamic_pointer_cast<Conv3d>(blocks["cond_encoder"]);
+            auto text_embedding_0  = std::dynamic_pointer_cast<Linear>(blocks["text_embedding.0"]);
+            auto text_embedding_2  = std::dynamic_pointer_cast<Linear>(blocks["text_embedding.2"]);
+            auto time_embedding_0  = std::dynamic_pointer_cast<Linear>(blocks["time_embedding.0"]);
+            auto time_embedding_2  = std::dynamic_pointer_cast<Linear>(blocks["time_embedding.2"]);
+            auto time_projection_1 = std::dynamic_pointer_cast<Linear>(blocks["time_projection.1"]);
+            auto head              = std::dynamic_pointer_cast<Head>(blocks["head"]);
+            auto audio_encoder     = std::dynamic_pointer_cast<WanCausalAudioEncoder>(blocks["casual_audio_encoder"]);
+            auto injector          = std::dynamic_pointer_cast<WanAudioInjector>(blocks["audio_injector"]);
+
+            // audio: prefix the first frame repeated for the motion frames,
+            // encode, then keep only the latent frames of the denoised clip.
+            auto first_col = ggml_ext_cont(ctx, ggml_ext_slice(ctx, audio_input, 1, 0, 1));
+            auto prefix    = ggml_repeat_4d(gg, first_col, audio_input->ne[0], motion_frames_pix, audio_input->ne[2], audio_input->ne[3]);
+            auto audio     = ggml_concat(gg, prefix, audio_input, 1);
+            auto audio_res = audio_encoder->forward(ctx, audio);  // local [dim, tokens+1, T_lat], global [dim, T_lat]
+            int64_t t_aud  = audio_res.first->ne[2];
+            auto merged    = ggml_ext_cont(ctx, ggml_ext_slice(ctx, audio_res.first, 2, motion_lat_frames, t_aud));
+            auto global    = ggml_ext_cont(ctx, ggml_ext_slice(ctx, audio_res.second, 1, motion_lat_frames, t_aud));
+
+            // noisy video (+ pose condition: zero pose input, so cond_encoder(0))
+            auto vid      = patch_embedding->forward(ctx, x);  // [w_len, h_len, t_len, dim]
+            int64_t w_len = vid->ne[0], h_len = vid->ne[1], t_len = vid->ne[2];
+            vid           = ggml_add(gg, vid, cond_encoder->forward(ctx, ggml_scale(gg, x, 0.0f)));
+            vid           = s2v_tokens(ctx, vid);  // [dim, L_vid, 1]
+            int64_t seg_idx = t_len * h_len * w_len;
+
+            // token role embedding (trainable_cond_mask): 0 = noisy video, 1 = reference, 2 = motion
+            auto cond_mask = params["trainable_cond_mask.weight"];
+            auto cm        = [&](int i) { return ggml_reshape_3d(gg, ggml_ext_cont(ctx, ggml_ext_slice(ctx, cond_mask, 1, i, i + 1)), config.dim, 1, 1); };
+            vid            = ggml_add(gg, vid, cm(0));
+
+            auto ref = s2v_tokens(ctx, patch_embedding->forward(ctx, ref_latents));
+            ref      = ggml_add(gg, ref, cm(1));
+            x        = ggml_concat(gg, vid, ref, 1);
+
+            if (!drop_motion && motion_latents != nullptr) {
+                auto mot = ggml_add(gg, frame_pack_motion_tokens(ctx, motion_latents), cm(2));
+                x        = ggml_concat(gg, x, mot, 1);
+            }
+
+            // time embeddings for {t, 0}
+            auto e_full  = ggml_ext_timestep_embedding(ctx, timestep, config.freq_dim);  // [freq_dim, 2]
+            e_full       = time_embedding_0->forward(ctx, e_full);
+            e_full       = ggml_silu_inplace(gg, e_full);
+            e_full       = time_embedding_2->forward(ctx, e_full);  // [dim, 2]
+            auto e0      = ggml_silu(gg, e_full);
+            e0           = time_projection_1->forward(ctx, e0);  // [dim*6, 2]
+            e0           = ggml_reshape_3d(gg, e0, config.dim, 6, 2);
+            auto e0_vid  = ggml_ext_cont(ctx, ggml_ext_slice(ctx, e0, 2, 0, 1));  // [dim, 6, 1]
+            auto e0_zero = ggml_ext_cont(ctx, ggml_ext_slice(ctx, e0, 2, 1, 2));  // [dim, 6, 1]
+            auto e_vid   = ggml_ext_cont(ctx, ggml_ext_slice(ctx, e_full, 1, 0, 1));  // [dim, 1]
+
+            // text context
+            context = text_embedding_0->forward(ctx, context);
+            context = gelu_tanh_exact(gg, context);
+            context = text_embedding_2->forward(ctx, context);  // [dim, text_len, 1]
+
+            // The injection reshapes the video tokens to one row per latent
+            // frame; the reference guarantees audio frames == t_len.
+            GGML_ASSERT(merged->ne[2] == t_len && seg_idx % t_len == 0);
+            sd::ggml_graph_cut::mark_graph_cut(x, "wan.prelude", "x");
+            for (int i = 0; i < config.num_layers; i++) {
+                auto block = std::dynamic_pointer_cast<WanAttentionBlock>(blocks["blocks." + std::to_string(i)]);
+                x          = block->forward_s2v(ctx, x, e0_vid, e0_zero, seg_idx, pe, context);
+                auto iter  = config.audio_inject_mapping.find(i);
+                if (iter != config.audio_inject_mapping.end()) {
+                    x = injector->forward(ctx, x, seg_idx, t_len, iter->second, merged, global);
+                }
+                sd::ggml_graph_cut::mark_graph_cut(x, "wan.blocks." + std::to_string(i), "x");
+            }
+
+            // only the noisy-video tokens reach the head
+            x = ggml_ext_slice(ctx, x, 1, 0, seg_idx);
+            x = head->forward(ctx, x, e_vid);
+            return unpatchify(ctx, x, t_len, h_len, w_len);  // [W, H, T, C]
         }
 
         ggml_tensor* forward(GGMLRunnerContext* ctx,
@@ -1069,11 +1279,137 @@ namespace WAN {
             return restore_trailing_singleton_dims(GGMLRunner::compute(get_graph, n_threads, false), x.dim());
         }
 
+        // np.linspace(a, b, n).astype(int) (rope_precompute spatial/temporal sampling)
+        static std::vector<int> s2v_linspace_int(double a, double b, int n) {
+            std::vector<int> out(n);
+            if (n == 1) {
+                out[0] = static_cast<int>(a);
+                return out;
+            }
+            for (int i = 0; i < n; i++) {
+                out[i] = static_cast<int>(a + (b - a) * i / (n - 1));
+            }
+            return out;
+        }
+
+        static void s2v_append_grid_ids(std::vector<std::vector<float>>& ids,
+                                        const std::vector<int>& f_pos,
+                                        const std::vector<int>& h_pos,
+                                        const std::vector<int>& w_pos) {
+            for (int f : f_pos) {
+                for (int h : h_pos) {
+                    for (int w : w_pos) {
+                        ids.push_back({static_cast<float>(f), static_cast<float>(h), static_cast<float>(w)});
+                    }
+                }
+            }
+        }
+
+        // Positional ids of the reference-pipeline S2V sequence. The noisy video
+        // sits at t = 0..t_len-1, the reference image at t = 30, the FramePack
+        // motion tokens at negative times (past); rope_precompute's conj() on
+        // negative starts is equivalent to a negative position.
+        static std::vector<std::vector<float>> gen_s2v_ids(int64_t t_len, int64_t h_len, int64_t w_len, bool with_motion) {
+            std::vector<std::vector<float>> ids;
+            std::vector<int> full_h = s2v_linspace_int(0, (double)h_len - 1, (int)h_len);
+            std::vector<int> full_w = s2v_linspace_int(0, (double)w_len - 1, (int)w_len);
+            std::vector<int> full_t((size_t)t_len);
+            for (int i = 0; i < t_len; i++) {
+                full_t[i] = i;
+            }
+            s2v_append_grid_ids(ids, full_t, full_h, full_w);  // noisy video
+            s2v_append_grid_ids(ids, {30}, full_h, full_w);    // reference image
+            if (with_motion) {
+                // buckets {1, 2, 16}: post at t=-1 full res, 2x at t=-3 half res,
+                // 4x quarter res stretched over [-19, -4] (np.linspace(19, 4, 4)
+                // conjugated), spatial indices stretched over the full grid.
+                s2v_append_grid_ids(ids, {-1}, full_h, full_w);
+                s2v_append_grid_ids(ids, {-3},
+                                    s2v_linspace_int(0, (double)h_len - 1, (int)h_len / 2),
+                                    s2v_linspace_int(0, (double)w_len - 1, (int)w_len / 2));
+                s2v_append_grid_ids(ids, {-19, -14, -9, -4},
+                                    s2v_linspace_int(0, (double)h_len - 1, (int)h_len / 4),
+                                    s2v_linspace_int(0, (double)w_len - 1, (int)w_len / 4));
+            }
+            return ids;
+        }
+
+        // One reference-pipeline S2V denoising forward (multi-segment mode).
+        sd::Tensor<float> compute_s2v_reference(int n_threads,
+                                                const sd::Tensor<float>& x,
+                                                float timestep,
+                                                const sd::Tensor<float>& raw_context,
+                                                const sd::Tensor<float>& ref_latent,
+                                                const sd::Tensor<float>& motion_latents,
+                                                const sd::Tensor<float>& audio_input) {
+            GGML_ASSERT(!ref_latent.empty() && !audio_input.empty() && !raw_context.empty());
+            // zero-pad the text embeddings to text_len rows (reference contract)
+            const int64_t text_dim    = raw_context.shape()[0];
+            const int64_t n_rows      = raw_context.numel() / text_dim;
+            sd::Tensor<float> context = raw_context;
+            if (n_rows < config.text_len) {
+                context = sd::zeros<float>({text_dim, config.text_len, 1});
+                std::copy_n(raw_context.data(), static_cast<size_t>(n_rows * text_dim), context.data());
+            }
+            const bool with_motion      = !motion_latents.empty();
+            sd::Tensor<float> timesteps = sd::Tensor<float>::from_vector({timestep, 0.f});
+
+            auto get_graph = [&]() -> ggml_cgraph* {
+                ggml_cgraph* gf        = new_graph_custom(WAN_GRAPH_SIZE * 2);
+                ggml_tensor* x_in      = make_input(x);
+                ggml_tensor* ts_in     = make_input(timesteps);
+                ggml_tensor* ctx_in    = make_input(context);
+                ggml_tensor* ref_in    = make_input(ref_latent);
+                ggml_tensor* motion_in = make_optional_input(motion_latents);
+                ggml_tensor* audio_in  = make_input(audio_input);
+
+                const int64_t pt = std::get<0>(config.patch_size), ph = std::get<1>(config.patch_size), pw = std::get<2>(config.patch_size);
+                GGML_ASSERT(x_in->ne[0] % pw == 0 && x_in->ne[1] % ph == 0 && x_in->ne[2] % pt == 0);
+                const int64_t w_len = x_in->ne[0] / pw, h_len = x_in->ne[1] / ph, t_len = x_in->ne[2] / pt;
+
+                sd::PECacheKey pe_key("wan.s2v_reference.pe");
+                pe_key.add(t_len).add(h_len).add(w_len).add(with_motion ? 1 : 0).add(config.theta).add(config.axes_dim);
+                auto pe = make_input(pe_cache_.get_or_create(pe_key, [&]() {
+                    auto ids    = gen_s2v_ids(t_len, h_len, w_len, with_motion);
+                    auto pe_vec = Rope::embed_nd(ids, 1, static_cast<float>(config.theta), config.axes_dim);
+                    int pos_len = static_cast<int>(pe_vec.size() / config.axes_dim_sum / 2);
+                    return sd::Tensor<float>({2, 2, config.axes_dim_sum / 2, pos_len}, std::move(pe_vec));
+                }));
+
+                auto runner_ctx  = get_context();
+                ggml_tensor* out = wan.forward_s2v_reference(&runner_ctx,
+                                                             x_in,
+                                                             ts_in,
+                                                             ctx_in,
+                                                             ref_in,
+                                                             motion_in,
+                                                             audio_in,
+                                                             pe,
+                                                             wan_s2v::MOTION_FRAMES_PIX,
+                                                             wan_s2v::MOTION_LAT_FRAMES,
+                                                             !with_motion);
+                ggml_build_forward_expand(gf, out);
+                return gf;
+            };
+            return restore_trailing_singleton_dims(GGMLRunner::compute(get_graph, n_threads, false), x.dim());
+        }
+
         sd::Tensor<float> compute(int n_threads,
                                   const DiffusionParams& diffusion_params) override {
             GGML_ASSERT(diffusion_params.x != nullptr);
             GGML_ASSERT(diffusion_params.timesteps != nullptr);
             const auto* extra = diffusion_extra_as<WanDiffusionExtra>(diffusion_params);
+            if (config.model_type == "s2v" && extra->s2v_audio != nullptr) {
+                GGML_ASSERT(diffusion_params.ref_latents != nullptr && !diffusion_params.ref_latents->empty());
+                GGML_ASSERT(diffusion_params.timesteps->numel() >= 1);
+                return compute_s2v_reference(n_threads,
+                                             *diffusion_params.x,
+                                             diffusion_params.timesteps->data()[0],
+                                             tensor_or_empty(diffusion_params.context),
+                                             (*diffusion_params.ref_latents)[0],
+                                             tensor_or_empty(extra->s2v_motion_latents),
+                                             *extra->s2v_audio);
+            }
             static const std::vector<sd::Tensor<float>> no_ref_latents;
             const auto& ref_latents = config.model_type == "s2v" && diffusion_params.ref_latents != nullptr
                                           ? *diffusion_params.ref_latents

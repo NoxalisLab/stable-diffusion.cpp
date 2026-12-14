@@ -636,6 +636,7 @@ namespace sd::dgl {
              number("guidance", 0, 1000, 3.5), optional_list("skip_layers", Kind::Integer),
              optional("vace_context", Kind::Tensor), number("vace_strength", 0, 100, 1),
              optional("audio_embedding", Kind::Tensor), optional("video_positions", Kind::Tensor),
+             optional("s2v_audio", Kind::Tensor), optional("motion_latents", Kind::Tensor),
              integer("audio_length", 0, INT_MAX, 0),
              number("fps", 0.01, 100000, 24), number("video_sigma_shift", 0.001, 1000, 12), number("audio_sigma_shift", 0.001, 1000, 3),
              optional("circular_x", Kind::Boolean, false), optional("circular_y", Kind::Boolean, false),
@@ -692,6 +693,9 @@ namespace sd::dgl {
             {Kind::Tensor}, execute_ltx_video_positions);
         registry["wan::s2v_audio_window"] = make_operation(
             {required("embedding", Kind::Tensor), integer("latent_frames", 1, 65536)}, {Kind::Tensor}, execute_s2v_audio_window);
+        registry["wan::s2v_segment_audio"] = make_operation(
+            {required("embedding", Kind::Tensor), integer("segment", 0, 1 << 20), integer("frames", 1, 65536), integer("fps", 1, 1000, 16)},
+            {Kind::Tensor}, execute_s2v_segment_audio);
         registry["encode_vision"] = make_operation(
             {required("encoder", Kind::VisionEncoder), required("image", Kind::Tensor), optional("pooled", Kind::Boolean, false),
              integer("clip_skip", -16, 1024, -2), optional("zero", Kind::Boolean, false),

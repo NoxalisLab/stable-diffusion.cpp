@@ -70,6 +70,12 @@ struct WanDiffusionExtra {
     float vace_strength                   = 1.f;
     // S2V audio, sd::Tensor layout: [dim, T_latent*4, layers].
     const sd::Tensor<float>* audio_embed = nullptr;
+    // S2V reference-pipeline (multi-segment) mode, wan/speech2video.py semantics:
+    // audio bucket rows of this segment, sd::Tensor layout [dim, frames, layers]
+    // (the model prefixes the 73 motion frames itself), and the 19 latent
+    // frames of FramePack motion history (absent on the first segment).
+    const sd::Tensor<float>* s2v_audio          = nullptr;
+    const sd::Tensor<float>* s2v_motion_latents = nullptr;
 };
 
 struct HiDreamO1DiffusionExtra {

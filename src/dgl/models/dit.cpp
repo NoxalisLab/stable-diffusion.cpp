@@ -391,7 +391,8 @@ namespace sd::dgl::models {
         } else if (sd_version_is_anima(version())) {
             params.extra = AnimaDiffusionExtra{present(condition.c_t5_ids), present(condition.c_t5_weights)};
         } else if (sd_version_is_wan(version())) {
-            params.extra = WanDiffusionExtra{present(options.vace_context), options.vace_strength, present(options.audio_embedding)};
+            params.extra = WanDiffusionExtra{present(options.vace_context), options.vace_strength, present(options.audio_embedding),
+                                             present(options.s2v_audio), present(options.motion_latents)};
         } else if (sd_version_is_hunyuan_video(version())) {
             params.extra = HunyuanVideoDiffusionExtra{&guidance, first(condition.extra_c_crossattns), params.y, present(lookahead_time)};
         } else if (version() == VERSION_HIDREAM_O1) {

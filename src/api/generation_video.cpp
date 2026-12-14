@@ -3,7 +3,11 @@
 #include <algorithm>
 #include <cmath>
 
+#include "core/util.h"
+#include "dgl/ops/audio.h"
+#include "model/diffusion/wan_s2v_plan.hpp"
 #include "model/vae/audio_geometry.hpp"
+#include "runtime/audio_processing.h"
 
 namespace sd::api {
     static void predictor_option(GenerationTemplate& request, const std::string& option) {
@@ -35,6 +39,88 @@ namespace sd::api {
         request.fields["audio_encoder_options"] = arguments(loader_options(config, SDBackendModule::TE, request.definition));
         request.fields["audio"]                 = "{samples = driving_audio[:, :math::floor(sample_rate * frames / fps)], sample_rate = sample_rate}";
         predictor_option(request, ", audio_embedding = audio_embedding");
+    }
+
+    // wav2vec2 feature-extractor output length (50 Hz frames) for a 16 kHz
+    // waveform: seven valid convolutions, kernels {10,3,3,3,3,2,2}, strides
+    // {5,2,2,2,2,2,2}.
+    static int64_t wav2vec2_frames(int64_t samples) {
+        static const int kernels[] = {10, 3, 3, 3, 3, 2, 2};
+        static const int strides[] = {5, 2, 2, 2, 2, 2, 2};
+        for (int i = 0; i < 7; ++i) {
+            if (samples < kernels[i])
+                return 0;
+            samples = (samples - kernels[i]) / strides[i] + 1;
+        }
+        return samples;
+    }
+
+    // Wan2.2-S2V reference pipeline (wan/speech2video.py generate): the audio
+    // drives num_segments autoregressive clips of --video-frames frames. The
+    // DGL segment code is generated here because the segment count depends on
+    // the audio length and DGL has no runtime-dependent control flow.
+    static void s2v_segments(GenerationTemplate& request) {
+        const auto tracks = bound_audios(request.options, "ref_audios");
+        const auto audio  = sd::dgl::ops::audio_view(*tracks[0].data, tracks[0].sample_rate);
+        auto mono = sd::audio::downmix_to_mono(audio.data, audio.sample_count, audio.channels);
+        mono      = sd::audio::resample_audio(mono.data(), mono.size(), audio.sample_rate, 16000);
+        const int64_t t30 = wan_s2v::audio_frames_at_30hz(wav2vec2_frames(static_cast<int64_t>(mono.size())));
+        if (t30 < 1)
+            throw dgl::Error(SD_STATUS_INVALID_ARGUMENT, "Wan S2V driving audio is too short");
+        const int frames = request.video->video_frames;
+        const int fps    = request.values.at("fps").get<int>();
+        const auto plan  = wan_s2v::plan_segments(t30, frames, fps);
+        if (plan.t_len < 1)
+            throw dgl::Error(SD_STATUS_INVALID_ARGUMENT, "Wan2.2 S2V needs at least 5 video frames per segment");
+        if (plan.num_segments > 1)
+            LOG_INFO("Wan2.2-S2V: audio spans %d autoregressive segments of %d frames (%d output frames total)",
+                     plan.num_segments, frames, plan.total_frames);
+        request.values["seg_frames"]        = frames;
+        request.values["seg_latent_frames"] = plan.t_len;
+
+        const auto n     = [](const char* name, int r) { return std::string(name) + "_" + std::to_string(r); };
+        const auto& sopt = request.fields.at("sample_options");
+        const auto& gopt = request.fields.at("guidance_options");
+        const auto& vopt = request.vae_options;
+        const auto& gfn  = request.fields.at("guidance_function");
+        std::string code;
+        for (const auto& seg : plan.segments) {
+            const int r = seg.index;
+            const std::string motion = seg.drop_motion ? "" : ", motion_latents = " + n("motion", r);
+            code += "    " + n("audio", r) + " = wan::s2v_segment_audio(speech, segment = " + std::to_string(r) + ", frames = seg_frames, fps = fps)\n";
+            code += "    " + n("pos", r) + " = predictor(model, positive, ref_latents = [reference_latent], s2v_audio = " + n("audio", r) + motion + ")\n";
+            // reference arg_null: "audio_input": 0.0 * audio_input; ref/motion kept
+            code += "    " + n("neg", r) + " = predictor(model, negative, ref_latents = [reference_latent], s2v_audio = tensor::zeros_like(" + n("audio", r) + ")" + motion + ")\n";
+            code += "    " + n("guided", r) + " = " + gfn + "(" + n("pos", r) + ", " + n("neg", r) + ", scale = cfg_scale" + gopt + ")\n";
+            if (r == 0) {
+                if (request.values.contains("custom_sigmas"))
+                    code += "    sigmas = tensor::vector(custom_sigmas, dtype = \"f32\")\n";
+                else
+                    code += "    sigmas = make_sigmas(guided_0, latent = base, steps = steps, scheduler = scheduler" + request.fields.at("schedule_options") + ")\n";
+            }
+            code += "    " + n("start", r) + " = add_noise(" + n("guided", r) + ", base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])\n";
+            code += "    " + n("latent", r) + " = sample(" + n("start", r) + ", sigmas, predict = " + n("guided", r) + ", method = method, rng = sampler_rng, eta = eta" + sopt + ")\n";
+            // causal-VAE warm-up prefix: reference latent on the first clip, motion latents afterwards
+            const std::string prefix = seg.drop_motion ? "reference_video" : n("motion", r);
+            code += "    " + n("decoded", r) + " = vae_decode(vae, dit_to_vae_latents(vae, tensor::concat([" + prefix + ", " + n("latent", r) + "], axis = 2))" + vopt + ", dtype = \"f32\")\n";
+            // image[:, :, -infer_frames:], then image[:, :, 3:] on the first clip
+            const int keep_lo = std::max(0, seg.decoded_frames - frames) + (seg.drop_motion ? 3 : 0);
+            code += "    " + n("emit", r) + " = " + n("decoded", r) + "[:, :, " + std::to_string(keep_lo) + ":" + std::to_string(seg.decoded_frames) + "]\n";
+            code += "    " + n("video", r) + " = " + (r == 0 ? n("emit", r) : "tensor::concat([" + n("video", r - 1) + ", " + n("emit", r) + "], axis = 2)") + "\n";
+            if (r + 1 < plan.num_segments) {
+                // rolling 73-frame motion buffer: mid-gray padding + the trailing generated frames
+                const auto& next = plan.segments[r + 1];
+                std::string tail = n("video", r) + "[:, :, " + std::to_string(next.motion_src_lo) + ":" + std::to_string(next.motion_src_hi) + "]";
+                std::string buffer = next.motion_gray_pad > 0
+                                         ? "tensor::concat([tensor::full([width, height, " + std::to_string(next.motion_gray_pad) + ", 3, 1], 0.5), " + tail + "], axis = 2)"
+                                         : tail;
+                code += "    " + n("motion", r + 1) + " = vae_to_dit_latents(vae, vae_encode(vae, " + buffer + ", rng = encode_rng" + vopt + "))\n";
+            }
+        }
+        request.fields["s2v_segments"] = code;
+        request.fields["s2v_video"]    = "image::to_u8(" + n("video", plan.num_segments - 1) + ")";
+        request.fields["s2v_latent"]   = n("latent", plan.num_segments - 1);
+        request.fields["entry"]        = "video_wan_s2v";
     }
 
     static void audiovisual(GenerationTemplate& request) {
@@ -132,6 +218,8 @@ namespace sd::api {
             if (first)
                 predictor_option(request, ", ref_latents = [reference_latent]");
             driving_audio(request);
+            if (first && request.flags.at("driving_audio").get<bool>())
+                s2v_segments(request);
         }
         if (request.flags.at("vision").get<bool>()) {
             if (!settings.clip_vision_path || !*settings.clip_vision_path)

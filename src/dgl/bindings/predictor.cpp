@@ -30,7 +30,7 @@ namespace sd::dgl {
         predictor.circular_x = get_bool(args, "circular_x");
         predictor.circular_y = get_bool(args, "circular_y");
         auto& options        = predictor.options;
-        for (const auto& [name, field] : {std::pair{"vace_context", &options.vace_context}, {"audio_embedding", &options.audio_embedding}, {"video_positions", &options.video_positions}}) {
+        for (const auto& [name, field] : {std::pair{"vace_context", &options.vace_context}, {"audio_embedding", &options.audio_embedding}, {"video_positions", &options.video_positions}, {"s2v_audio", &options.s2v_audio}, {"motion_latents", &options.motion_latents}}) {
             if (args.count(name)) {
                 *field = float_tensor(args, name);
             }

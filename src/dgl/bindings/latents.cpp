@@ -116,6 +116,20 @@ namespace sd::dgl {
             int(get_int(args, "fps")), int(get_int(args, "spatial_scale")), int(get_int(args, "temporal_scale")), get_bool(args, "causal")));
     }
 
+    Value execute_s2v_segment_audio(Values& args, RunState&) {
+        const auto& embedding = float_tensor(args, "embedding");
+        if (embedding.dim() != 3) {
+            throw std::runtime_error("audio embedding must have feature, frame and layer axes");
+        }
+        const auto frames = get_int(args, "frames");
+        validate_float_shape({embedding.shape()[0], frames, embedding.shape()[2]});
+        auto result = sd::dgl::ops::build_s2v_segment_audio(embedding, get_int(args, "segment"), frames, int(get_int(args, "fps")));
+        if (result.empty()) {
+            throw std::runtime_error("could not build the S2V segment audio");
+        }
+        return tensor_value(std::move(result));
+    }
+
     Value execute_s2v_audio_window(Values& args, RunState&) {
         const auto& embedding = float_tensor(args, "embedding");
         if (embedding.dim() != 3) {

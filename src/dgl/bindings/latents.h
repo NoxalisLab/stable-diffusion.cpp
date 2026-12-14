@@ -15,6 +15,7 @@ namespace sd::dgl {
     Value execute_audio_latent_shape(Values& args, RunState&);
     Value execute_ltx_video_positions(Values& args, RunState&);
     Value execute_s2v_audio_window(Values& args, RunState&);
+    Value execute_s2v_segment_audio(Values& args, RunState&);
 }  // namespace sd::dgl
 
 #endif  // __SD_DGL_BINDINGS_LATENTS_H__

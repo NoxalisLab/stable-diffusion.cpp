@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include "conditioning/wan_audio.h"
+#include "model/diffusion/wan_s2v_plan.hpp"
 #include "dgl/models/audio_vae.h"
 #include "dgl/models/fwd.h"
 #include "model/vae/audio_vae.hpp"
@@ -156,6 +157,38 @@ namespace sd::dgl::ops {
             }
         }
         return waveform;
+    }
+
+    sd::Tensor<float> build_s2v_segment_audio(const sd::Tensor<float>& stacked, int64_t segment, int64_t frames, int fps) {
+        const int64_t dim        = stacked.shape()[0];
+        const int64_t t_wav      = stacked.shape()[1];
+        const int64_t num_layers = stacked.shape()[2];
+        const int64_t t30        = wan_s2v::audio_frames_at_30hz(t_wav);
+        if (dim <= 0 || t_wav <= 0 || num_layers <= 0 || frames <= 0 || segment < 0 || fps <= 0 || t30 < 1) {
+            return {};
+        }
+        const double bucket_scale = static_cast<double>(wan_s2v::AUDIO_NATIVE_FPS) / fps;
+        sd::Tensor<float> result  = sd::zeros<float>({dim, frames, num_layers});
+        for (int64_t row = 0; row < frames; ++row) {
+            const int64_t frame = segment * frames + row;
+            const int64_t bi    = static_cast<int64_t>(std::llround(static_cast<double>(frame) * bucket_scale));
+            if (bi >= t30) {
+                continue;  // zero embedding past the end of the audio
+            }
+            const double source_pos = t30 > 1 ? static_cast<double>(bi) * (t_wav - 1) / (t30 - 1) : 0.0;
+            const int64_t source0   = std::min<int64_t>(static_cast<int64_t>(source_pos), t_wav - 1);
+            const int64_t source1   = std::min<int64_t>(source0 + 1, t_wav - 1);
+            const float fraction    = static_cast<float>(source_pos - source0);
+            for (int64_t layer = 0; layer < num_layers; ++layer) {
+                const float* a = stacked.data() + (layer * t_wav + source0) * dim;
+                const float* b = stacked.data() + (layer * t_wav + source1) * dim;
+                float* out     = result.data() + (layer * frames + row) * dim;
+                for (int64_t c = 0; c < dim; ++c) {
+                    out[c] = a[c] + (b[c] - a[c]) * fraction;
+                }
+            }
+        }
+        return result;
     }
 
     sd::Tensor<float> build_s2v_audio_window(const sd::Tensor<float>& stacked, int64_t batch_frames) {

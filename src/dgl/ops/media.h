@@ -25,6 +25,11 @@ namespace sd::dgl::ops {
     sd::Tensor<float> prepare_minimax_h3_reference_waveform(const sd::Audio& audio,
                                                             int target_sample_rate);
     sd::Tensor<float> build_s2v_audio_window(const sd::Tensor<float>& stacked, int64_t batch_frames);
+    // Audio bucket rows [segment * frames, (segment + 1) * frames) of the
+    // Wan2.2-S2V reference pipeline (get_audio_embed_bucket_fps): 50 -> 30 Hz
+    // linear interpolation (align_corners), one index per video frame, zeros
+    // past the end of the audio. stacked/result layout: [dim, frames, layers].
+    sd::Tensor<float> build_s2v_segment_audio(const sd::Tensor<float>& stacked, int64_t segment, int64_t frames, int fps);
 }  // namespace sd::dgl::ops
 
 #endif  // __SD_DGL_OPS_MEDIA_H__

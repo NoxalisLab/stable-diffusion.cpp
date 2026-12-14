@@ -34,6 +34,8 @@ namespace sd::dgl::models {
 
     struct DiffusionPredictionOptions {
         sd::Tensor<float> vace_context, audio_embedding, video_positions;
+        // Wan2.2-S2V reference-pipeline (multi-segment) inputs.
+        sd::Tensor<float> s2v_audio, motion_latents;
         std::vector<int> skip_layers;
         float guidance                      = 3.5f;
         float vace_strength                 = 1.f;
