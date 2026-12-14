@@ -1,8 +1,8 @@
-diff --git a/src/ggml-metal/ggml-metal.metal b/src/ggml-metal/ggml-metal.metal
-index 92258b73..9563ec08 100644
---- a/src/ggml-metal/ggml-metal.metal
-+++ b/src/ggml-metal/ggml-metal.metal
-@@ -7921,12 +7921,14 @@ kernel void kernel_cpy_t_t(
+diff --git a/src/ggml-metal/kernels/quantize.metal b/src/ggml-metal/kernels/quantize.metal
+index f2141c41..b377aab6 100644
+--- a/src/ggml-metal/kernels/quantize.metal
++++ b/src/ggml-metal/kernels/quantize.metal
+@@ -79,12 +79,14 @@ kernel void kernel_cpy_t_t(
          return;
      }
  
@@ -20,9 +20,9 @@ index 92258b73..9563ec08 100644
 +    const int32_t i1 = (n - i3*nn3 - i2*nn2)/args.ne0;
 +    const int64_t i0 = (n - i3*nn3 - i2*nn2 - (int64_t) i1*args.ne0);
  
-     device T1 * dst_data = (device T1 *) (dst + i3*args.nb3 + i2*args.nb2 + i1*args.nb1 + i0*args.nb0);
+     device char * dst_data = dst + i3*args.nb3 + i2*args.nb2 + i1*args.nb1 + i0*args.nb0;
  
-@@ -7973,12 +7975,14 @@ kernel void kernel_cpy_f32_q(
+@@ -135,12 +137,14 @@ kernel void kernel_cpy_f32_q(
          return;
      }
  
@@ -42,7 +42,7 @@ index 92258b73..9563ec08 100644
  
      device block_q * dst_data = (device block_q *)(dst + i3*args.nb3 + i2*args.nb2 + i1*args.nb1 + i0*args.nb0);
  
-@@ -8019,12 +8023,14 @@ kernel void kernel_cpy_q_f32(
+@@ -182,12 +186,14 @@ kernel void kernel_cpy_q_f32(
          return;
      }
  
@@ -62,48 +62,3 @@ index 92258b73..9563ec08 100644
  
      device const block_q * src_data = (device const block_q *)(src0 + i03*args.nb03 + i02*args.nb02 + i01*args.nb01);
      device       T4x4    * dst_data = (device       T4x4    *)(dst  +  i3*args.nb3  +  i2*args.nb2  +  i1*args.nb1 + i0*args.nb0);
-@@ -10157,7 +10163,7 @@ kernel void kernel_mul_mm(
- 
-     // Store result tile to output matrix (with batch offset)
-     // cT.store handles bounds checking via tD's extents (M, N)
--    device float * dstBatch = (device float *)dst + im * N * M;
-+    device float * dstBatch = (device float *)dst + (uint64_t) im * N * M;
- 
-     auto tD = tensor(dstBatch, dextents<int32_t, 2>(M, N), array<int, 2>({1, M}));
-     cT.store(tD.slice(ra, rb));
-@@ -10341,7 +10347,7 @@ kernel void kernel_mul_mm(
-         // if no bounds checks on the output are needed, we can directly write to device memory
-         device float * C = (device float *) dst +
-             (r0 + 32*(sgitg &  1)) + \
--            (r1 + 16*(sgitg >> 1)) * args.ne0 + im*args.ne1*args.ne0;
-+            (r1 + 16*(sgitg >> 1)) * args.ne0 + (uint64_t) im*args.ne1*args.ne0;
- 
-         for (short i = 0; i < 8; i++) {
-             simdgroup_store(mc[i], C + 8*(i%4) + 8*args.ne0*(i/4), args.ne0, 0, false);
-@@ -10360,7 +10366,7 @@ kernel void kernel_mul_mm(
- 
-         if (sgitg == 0) {
-             for (int j = tiitg; j < nr1; j += NR1) {
--                device float  * D  = (device float  *) dst + r0 + (r1 + j)*args.ne0 + im*args.ne1*args.ne0;
-+                device float  * D  = (device float  *) dst + r0 + (r1 + j)*args.ne0 + (uint64_t) im*args.ne1*args.ne0;
-                 device float4 * D4 = (device float4 *) D;
- 
-                 threadgroup float  * C  = temp_str + (j*NR0);
-@@ -10735,7 +10741,7 @@ kernel void kernel_mul_mm_id(
-         const short ide = id % args.ne20;
-         const short idt = id / args.ne20;
- 
--        device float  * D  = (device float  *) dst + r0 + ide*args.ne0 + idt*args.ne1*args.ne0;
-+        device float  * D  = (device float  *) dst + r0 + ide*args.ne0 + (uint64_t) idt*args.ne1*args.ne0;
-         device float4 * D4 = (device float4 *) D;
- 
-         threadgroup float  * C  = (threadgroup float  *) shmem + j*NR0;
-@@ -10951,7 +10957,7 @@ kernel void kernel_mul_mv_id(
-     device const char * src0_cur = src0s + i02*args.nb02;
-     device const char * src1_cur = src1  + i11*args.nb11 + i12*args.nb12;
- 
--    device char * dst_cur = dst + (i1*args.ne0 + i2*args.ne1*args.ne0)*sizeof(float);
-+    device char * dst_cur = dst + ((uint64_t) i1*args.ne0 + (uint64_t) i2*args.ne1*args.ne0)*sizeof(float);
- 
-     ggml_metal_kargs_mul_mv args0 = {
-         /*.ne00 =*/ args.ne00,

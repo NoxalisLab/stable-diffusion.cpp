@@ -21,21 +21,21 @@ if(SD_SERVER_BUILD_FRONTEND AND EXISTS "${FRONTEND_DIR}")
         set(HAVE_FRONTEND_BUILD ON)
 
         add_custom_target(${TARGET}_frontend_install
-            COMMAND "${PNPM_EXECUTABLE}" -C "${FRONTEND_DIR}" install
+            COMMAND "${PNPM_EXECUTABLE}" --ignore-workspace -C "${FRONTEND_DIR}" install
             WORKING_DIRECTORY "${FRONTEND_DIR}"
             COMMENT "Installing frontend dependencies"
             VERBATIM
         )
 
         add_custom_target(${TARGET}_frontend_build
-            COMMAND "${PNPM_EXECUTABLE}" -C "${FRONTEND_DIR}" run build
+            COMMAND "${PNPM_EXECUTABLE}" --ignore-workspace -C "${FRONTEND_DIR}" run build
             WORKING_DIRECTORY "${FRONTEND_DIR}"
             COMMENT "Building frontend"
             VERBATIM
         )
 
         add_custom_target(${TARGET}_frontend_header
-            COMMAND "${PNPM_EXECUTABLE}" -C "${FRONTEND_DIR}" run build:header
+            COMMAND "${PNPM_EXECUTABLE}" --ignore-workspace -C "${FRONTEND_DIR}" run build:header
             WORKING_DIRECTORY "${FRONTEND_DIR}"
             COMMENT "Generating gen_index_html.h"
             VERBATIM
@@ -64,15 +64,21 @@ endif()
 
 add_executable(${TARGET}
     ../common/common.cpp
+    ../common/dgl_model_sources.cpp
     ../common/log.cpp
     ../common/media_io.cpp
     main.cpp
+    server_access.cpp
     runtime.cpp
+    model_catalog.cpp
+    routes_models.cpp
     async_jobs.cpp
     routes_index.cpp
     routes_openai.cpp
     routes_sdapi.cpp
     routes_sdcpp.cpp
+    routes_dgl.cpp
+    routes_media.cpp
 )
 if(APPLE)
     sd_set_macos_rpaths(${TARGET})
@@ -88,16 +94,33 @@ else()
     message(STATUS "HAVE_INDEX_HTML disabled")
 endif()
 
+file(GLOB BUILTIN_RECIPE_FILES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/recipes/*.json")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${BUILTIN_RECIPE_FILES})
+# Keep recipes in separate literals to stay within MSVC's string size limit.
+set(SD_BUILTIN_RECIPES "")
+foreach(RECIPE_FILE IN LISTS BUILTIN_RECIPE_FILES)
+    file(READ "${RECIPE_FILE}" RECIPE_JSON)
+    string(APPEND SD_BUILTIN_RECIPES "R\"recipes(${RECIPE_JSON})recipes\",\n")
+endforeach()
+configure_file(recipes_builtin.h.in "${CMAKE_CURRENT_BINARY_DIR}/recipes_builtin.h" @ONLY)
+
+set(DGL_TEMPLATES_DIR "${PROJECT_SOURCE_DIR}/dgl-templates")
+file(GLOB_RECURSE BUILTIN_DGL_TEMPLATE_FILES RELATIVE "${DGL_TEMPLATES_DIR}"
+    CONFIGURE_DEPENDS "${DGL_TEMPLATES_DIR}/*.dgl")
+list(LENGTH BUILTIN_DGL_TEMPLATE_FILES SD_BUILTIN_DGL_TEMPLATE_COUNT)
+set(SD_BUILTIN_DGL_TEMPLATES "")
+foreach(TEMPLATE_ID IN LISTS BUILTIN_DGL_TEMPLATE_FILES)
+    set(TEMPLATE_FILE "${DGL_TEMPLATES_DIR}/${TEMPLATE_ID}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${TEMPLATE_FILE}")
+    file(READ "${TEMPLATE_FILE}" TEMPLATE_SOURCE)
+    string(APPEND SD_BUILTIN_DGL_TEMPLATES "        {\"${TEMPLATE_ID}\"sv, R\"SD_DGL_TEMPLATE(${TEMPLATE_SOURCE})SD_DGL_TEMPLATE\"sv},\n")
+endforeach()
+configure_file(dgl_templates_builtin.h.in "${CMAKE_CURRENT_BINARY_DIR}/dgl_templates_builtin.h" @ONLY)
+target_include_directories(${TARGET} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+
 install(TARGETS ${TARGET} RUNTIME)
 target_link_libraries(${TARGET} PRIVATE stable-diffusion ${CMAKE_THREAD_LIBS_INIT})
-if(SD_WEBP)
-    target_compile_definitions(${TARGET} PRIVATE SD_USE_WEBP)
-    target_link_libraries(${TARGET} PRIVATE webp libwebpmux)
-endif()
-if(SD_WEBM)
-    target_compile_definitions(${TARGET} PRIVATE SD_USE_WEBM)
-    target_link_libraries(${TARGET} PRIVATE webm)
-endif()
+sd_add_download(${TARGET})
 
 # due to httplib; it contains a pragma for MSVC, but other things need explicit flags
 if(WIN32 AND NOT MSVC)

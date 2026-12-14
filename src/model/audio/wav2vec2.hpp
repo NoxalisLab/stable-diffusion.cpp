@@ -1,478 +1,430 @@
 #ifndef __SD_MODEL_AUDIO_WAV2VEC2_HPP__
 #define __SD_MODEL_AUDIO_WAV2VEC2_HPP__
 
-#include <array>
-#include <functional>
+#include <algorithm>
+#include <cinttypes>
+#include <cmath>
+#include <cstdio>
+#include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
-#include "core/ggml_extend.hpp"
+#include "core/ggml_extend.h"
+#include "core/ggml_runner.h"
+#include "model.h"
+#include "model/common/ggml_block.hpp"
 
-#define WAV2VEC2_GRAPH_SIZE 8192
-
-// ggml port of wav2vec2-large-xlsr-53 (HF Wav2Vec2Model, do_stable_layer_norm=true,
-// feat_extract_norm="layer"), the audio encoder of Wan2.2 S2V. GGUF canonical
-// tensor prefix: audio_encoders.wav2vec2. with unchanged HF suffixes.
 namespace Wav2Vec2 {
 
-    // Called at each verification control point with the graph tensor holding it.
-    typedef std::function<void(const std::string&, ggml_tensor*)> ObserverCallback;
-
     struct Wav2Vec2Config {
-        int64_t hidden_size       = 1024;
-        int num_hidden_layers     = 24;
-        int num_attention_heads   = 16;  // head_dim = 64
-        int64_t intermediate_size = 4096;
-        float layer_norm_eps      = 1e-5f;
+        int64_t embed_dim             = 1024;
+        int64_t conv_dim              = 512;
+        int num_heads                 = 16;
+        int num_layers                = 24;
+        std::string feat_extract_norm = "layer";
+        bool conv_bias                = true;
+        bool do_normalize             = true;
+        bool do_stable_layer_norm     = true;
 
-        // Feature extractor: 7 valid (padding 0) conv layers, conv_bias=true.
-        // Cumulative stride 320, receptive field 400 samples: 16 kHz -> ~50 Hz.
-        int64_t conv_dim                             = 512;
-        static constexpr int num_conv_layers         = 7;
-        std::array<int, num_conv_layers> conv_kernel = {10, 3, 3, 3, 3, 2, 2};
-        std::array<int, num_conv_layers> conv_stride = {5, 2, 2, 2, 2, 2, 2};
-
-        // Positional conv embedding: kernel 128, padding 64, groups=16
-        // (16 groups of 64 in-channels -> 64 out-channels each; NOT depthwise).
-        // weight_norm is fused into a single kernel tensor at GGUF conversion.
-        int pos_conv_kernel = 128;
-        int pos_conv_groups = 16;
-
-        // Smallest input for which every conv layer still outputs >= 1 frame
-        // (the receptive field, 400 samples = 25 ms). Below it the graph would
-        // reach a zero-length im2col and abort inside ggml.
-        int64_t min_input_samples() const {
-            int64_t n = 1;
-            for (int i = num_conv_layers - 1; i >= 0; i--) {
-                n = (n - 1) * conv_stride[i] + conv_kernel[i];
+        static Wav2Vec2Config detect_from_weights(const String2TensorStorage& tensor_storage_map, const std::string& prefix) {
+            Wav2Vec2Config config;
+            auto it = tensor_storage_map.find(prefix + "encoder.layer_norm.bias");
+            if (it == tensor_storage_map.end()) {
+                LOG_WARN("wav2vec2: %sencoder.layer_norm.bias not found, using large defaults", prefix.c_str());
+                return config;
             }
-            return n;
+            config.embed_dim = it->second.ne[0];
+            if (config.embed_dim == 1024) {
+                config.embed_dim            = 1024;
+                config.num_heads            = 16;
+                config.num_layers           = 24;
+                config.feat_extract_norm    = "layer";
+                config.conv_bias            = true;
+                config.do_normalize         = true;
+                config.do_stable_layer_norm = true;
+            } else if (config.embed_dim == 768) {
+                config.embed_dim            = 768;
+                config.num_heads            = 12;
+                config.num_layers           = 12;
+                config.feat_extract_norm    = "group";
+                config.conv_bias            = false;
+                config.do_normalize         = false;
+                config.do_stable_layer_norm = false;
+            } else {
+                LOG_WARN("wav2vec2: unsupported embed_dim %" PRId64 ", using large defaults", config.embed_dim);
+                config.embed_dim = 1024;
+            }
+            return config;
         }
-
-        // The S2V DiT consumes ALL hidden states: post-pos_conv embedding +
-        // block outputs 0..22 + final LayerNorm output.
-        static constexpr int num_hidden_states = 25;
     };
 
-    // The vendored ggml_conv_1d materializes the im2col activations in F16 even
-    // with f32 weights, which alone exceeds the level-A verification budget
-    // (NRMSE <= 1e-5 per control point). Same graph as ggml_conv_1d but with an
-    // f32 im2col destination, and the reduction axis split into chunks summed
-    // as separate graph ops: the CPU f32 dot accumulates near-sequentially, and
-    // on the 8192-long pos_conv reductions its rounding noise alone (~1e-5
-    // relative) would consume the whole level-A budget. Chunking restores a
-    // blocked summation order comparable to the reference sgemm.
-    __STATIC_INLINE__ ggml_tensor* ggml_ext_conv_1d_f32(ggml_context* ctx,
-                                                        ggml_tensor* w,  // ne [K, IC, OC]
-                                                        ggml_tensor* x,  // ne [L, IC, N]
-                                                        int stride,
-                                                        int padding) {
-        auto im2col = ggml_im2col(ctx, w, x, stride, 0, padding, 0, 1, 0, false, GGML_TYPE_F32);  // ne [IC*K, OL, N]
-        int64_t R   = im2col->ne[0];                                                              // reduction length, IC*K
-        int64_t M   = im2col->ne[2] * im2col->ne[1];
-        auto lhs    = ggml_reshape_2d(ctx, im2col, R, M);
-        auto rhs    = ggml_reshape_2d(ctx, w, R, w->ne[2]);
-
-        const int64_t chunk = 512;
-        ggml_tensor* result = nullptr;
-        if (R <= chunk) {
-            result = ggml_mul_mat(ctx, lhs, rhs);
-        } else {
-            for (int64_t r0 = 0; r0 < R; r0 += chunk) {
-                int64_t r1 = std::min(R, r0 + chunk);
-                auto part  = ggml_mul_mat(ctx,
-                                          ggml_ext_slice(ctx, lhs, 0, r0, r1),
-                                          ggml_ext_slice(ctx, rhs, 0, r0, r1));
-                result     = (result == nullptr) ? part : ggml_add(ctx, result, part);
-            }
-        }
-        // result is [M = OL*N, OC]: the flat order is (ol, n, oc), so a plain
-        // reshape to [OL, OC, N] would interleave batch and channels for N > 1.
-        int64_t OL = im2col->ne[1], N = im2col->ne[2];
-        if (N == 1) {
-            return ggml_reshape_3d(ctx, result, OL, w->ne[2], 1);  // ne [OL, OC, 1]
-        }
-        result = ggml_reshape_3d(ctx, result, OL, N, w->ne[2]);
-        return ggml_ext_cont(ctx, ggml_permute(ctx, result, 0, 2, 1, 3));  // ne [OL, OC, N]
-    }
-
-    struct Conv1d : public UnaryBlock {
-        int64_t in_channels;
-        int64_t out_channels;
-        int kernel_size;
-        int stride;
-        int padding;
-
-        Conv1d(int64_t in_channels,
-               int64_t out_channels,
-               int kernel_size,
-               int stride  = 1,
-               int padding = 0)
-            : in_channels(in_channels),
-              out_channels(out_channels),
-              kernel_size(kernel_size),
-              stride(stride),
-              padding(padding) {}
-
-        void init_params(ggml_context* ctx,
-                         const String2TensorStorage& tensor_storage_map = {},
-                         const std::string prefix                       = "") override {
-            // torch [OC, IC, K] lands as ne [K, IC, OC] at GGUF write time.
-            ggml_type wtype  = get_type(prefix + "weight", tensor_storage_map, GGML_TYPE_F32);
-            params["weight"] = ggml_new_tensor_3d(ctx, wtype, kernel_size, in_channels, out_channels);
-            params["bias"]   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, out_channels);
+    struct Wav2Vec2NoLayerNormConvLayer : public UnaryBlock {
+        Wav2Vec2NoLayerNormConvLayer(int64_t in_channels, int64_t out_channels, int kernel_size, int stride, bool bias) {
+            blocks["conv"] = std::make_shared<Conv1d>(in_channels, out_channels, kernel_size, stride, 0, 1, 1, bias, true);
         }
 
-        // x: ne [L, IC, N] -> ne [OL, OC, N]
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
-            auto w = params["weight"];
-            // Conv weights are *stored* f16 in the production GGUF (spec §5) but the
-            // conv must *compute* in f32: the stock ggml_conv_1d path (f16 im2col +
-            // f16-accumulated dots) costs ~5e-3 NRMSE at the root of the pipeline,
-            // over the 2e-3 level-B per-point budget (spec §6). Cast and reuse the
-            // f32 im2col path; the extractor is ~4.2 M params, the cast is free.
-            if (w->type != GGML_TYPE_F32) {
-                w = ggml_cast(ctx->ggml_ctx, w, GGML_TYPE_F32);
-            }
-            x      = ggml_ext_conv_1d_f32(ctx->ggml_ctx, w, x, stride, padding);
-            auto b = ggml_reshape_3d(ctx->ggml_ctx, params["bias"], 1, out_channels, 1);
-            return ggml_add(ctx->ggml_ctx, x, b);
-        }
-    };
-
-    // HF Wav2Vec2LayerNormConvLayer (feat_extract_norm="layer", no GroupNorm in
-    // this checkpoint): conv1d(valid) -> LayerNorm(512) over the channel axis
-    // -> GELU(erf).
-    struct ConvLayerNormBlock : public GGMLBlock {
-        ConvLayerNormBlock(int64_t in_channels,
-                           int64_t out_channels,
-                           int kernel_size,
-                           int stride,
-                           float eps = 1e-5f) {
-            blocks["conv"]       = std::make_shared<Conv1d>(in_channels, out_channels, kernel_size, stride);
-            blocks["layer_norm"] = std::make_shared<LayerNorm>(out_channels, eps);
-        }
-
-        // x: ne [T_in, IC, N] -> ne [T_out, OC, N], T_out = floor((T_in - k)/s) + 1.
-        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) {
             auto conv = std::dynamic_pointer_cast<Conv1d>(blocks["conv"]);
-            auto ln   = std::dynamic_pointer_cast<LayerNorm>(blocks["layer_norm"]);
             x         = conv->forward(ctx, x);
-            // LayerNorm normalizes ne[0]: swing to channel-first, back after.
-            x = ggml_ext_cont(ctx->ggml_ctx, ggml_permute(ctx->ggml_ctx, x, 1, 0, 2, 3));  // [OC, T, N]
-            x = ln->forward(ctx, x);
-            // erf-exact GELU: ggml_ext_gelu / ggml_gelu are tanh approximations
-            // and would burn the whole verification tolerance across the stack.
-            x = ggml_gelu_erf(ctx->ggml_ctx, x);
-            return ggml_ext_cont(ctx->ggml_ctx, ggml_permute(ctx->ggml_ctx, x, 1, 0, 2, 3));  // [T, OC, N]
+            return ggml_gelu_erf_inplace(ctx->ggml_ctx, ggml_ext_cont(ctx, x));
         }
     };
 
-    // HF Wav2Vec2FeatureEncoder: the 7-layer conv stack (~4.2 M params).
-    struct FeatureExtractor : public GGMLBlock {
-        FeatureExtractor(const Wav2Vec2Config& config) {
-            for (int i = 0; i < Wav2Vec2Config::num_conv_layers; i++) {
-                int64_t in_ch = (i == 0) ? 1 : config.conv_dim;
-                blocks["conv_layers." + std::to_string(i)] =
-                    std::make_shared<ConvLayerNormBlock>(in_ch,
-                                                         config.conv_dim,
-                                                         config.conv_kernel[i],
-                                                         config.conv_stride[i],
-                                                         config.layer_norm_eps);
+    struct Wav2Vec2LayerNormConvLayer : public UnaryBlock {
+        Wav2Vec2LayerNormConvLayer(int64_t in_channels, int64_t out_channels, int kernel_size, int stride, bool bias) {
+            blocks["conv"]       = std::make_shared<Conv1d>(in_channels, out_channels, kernel_size, stride, 0, 1, 1, bias, true);
+            blocks["layer_norm"] = std::make_shared<LayerNorm>(out_channels);
+        }
+
+        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
+            auto conv       = std::dynamic_pointer_cast<Conv1d>(blocks["conv"]);
+            auto layer_norm = std::dynamic_pointer_cast<LayerNorm>(blocks["layer_norm"]);
+            x               = conv->forward(ctx, x);
+            // LayerNorm normalizes channels: [N, C, L] -> [N, L, C].
+            x = ggml_permute(ctx->ggml_ctx, x, 1, 0, 2, 3);
+            x = layer_norm->forward(ctx, x);
+            x = ggml_permute(ctx->ggml_ctx, x, 1, 0, 2, 3);
+            return ggml_gelu_erf_inplace(ctx->ggml_ctx, ggml_ext_cont(ctx, x));
+        }
+    };
+
+    struct Wav2Vec2GroupNormConvLayer : public UnaryBlock {
+        Wav2Vec2GroupNormConvLayer(int64_t in_channels, int64_t out_channels, int kernel_size, int stride, bool bias) {
+            blocks["conv"]       = std::make_shared<Conv1d>(in_channels, out_channels, kernel_size, stride, 0, 1, 1, bias, true);
+            blocks["layer_norm"] = std::make_shared<GroupNorm>((int)out_channels, out_channels, 1e-05f);
+        }
+
+        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
+            auto conv       = std::dynamic_pointer_cast<Conv1d>(blocks["conv"]);
+            auto layer_norm = std::dynamic_pointer_cast<GroupNorm>(blocks["layer_norm"]);
+            x               = conv->forward(ctx, x);
+            // ggml GroupNorm needs [N, C, H, W], with H=1 for audio.
+            x = ggml_reshape_4d(ctx->ggml_ctx, x, x->ne[0], 1, x->ne[1], x->ne[2]);
+            x = layer_norm->forward(ctx, x);
+            x = ggml_reshape_3d(ctx->ggml_ctx, x, x->ne[0], x->ne[2], x->ne[3]);
+            return ggml_gelu_erf_inplace(ctx->ggml_ctx, ggml_ext_cont(ctx, x));
+        }
+    };
+
+    struct Wav2Vec2FeatureEncoder : public UnaryBlock {
+        Wav2Vec2FeatureEncoder(const Wav2Vec2Config& config) {
+            GGML_ASSERT(config.feat_extract_norm == "layer" || config.feat_extract_norm == "group");
+            const int kernels[7] = {10, 3, 3, 3, 3, 2, 2};
+            const int strides[7] = {5, 2, 2, 2, 2, 2, 2};
+            int64_t in_channels  = 1;
+            for (int i = 0; i < 7; ++i) {
+                const std::string name = "conv_layers." + std::to_string(i);
+                if (config.feat_extract_norm == "layer") {
+                    blocks[name] = std::make_shared<Wav2Vec2LayerNormConvLayer>(in_channels, config.conv_dim, kernels[i], strides[i], config.conv_bias);
+                } else if (i == 0) {
+                    blocks[name] = std::make_shared<Wav2Vec2GroupNormConvLayer>(in_channels, config.conv_dim, kernels[i], strides[i], config.conv_bias);
+                } else {
+                    blocks[name] = std::make_shared<Wav2Vec2NoLayerNormConvLayer>(in_channels, config.conv_dim, kernels[i], strides[i], config.conv_bias);
+                }
+                in_channels = config.conv_dim;
             }
         }
 
-        // waveform: ne [T_samples, 1, N] (16 kHz mono, per-utterance normalized
-        // app-side) -> ne [T_frames, 512, N].
-        ggml_tensor* forward(GGMLRunnerContext* ctx,
-                             ggml_tensor* waveform,
-                             const ObserverCallback& observer = nullptr) {
-            ggml_tensor* x = waveform;
-            for (int i = 0; i < Wav2Vec2Config::num_conv_layers; i++) {
-                auto layer = std::dynamic_pointer_cast<ConvLayerNormBlock>(blocks["conv_layers." + std::to_string(i)]);
-                x          = layer->forward(ctx, x);
-                if (observer) {
-                    observer("conv_" + std::to_string(i), x);
+        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
+            for (int i = 0; i < 7; ++i) {
+                auto conv = std::dynamic_pointer_cast<UnaryBlock>(blocks["conv_layers." + std::to_string(i)]);
+                x         = conv->forward(ctx, x);
+            }
+            return ggml_permute(ctx->ggml_ctx, x, 1, 0, 2, 3);
+        }
+    };
+
+    struct Wav2Vec2FeatureProjection : public UnaryBlock {
+        Wav2Vec2FeatureProjection(const Wav2Vec2Config& config) {
+            blocks["layer_norm"] = std::make_shared<LayerNorm>(config.conv_dim);
+            blocks["projection"] = std::make_shared<Linear>(config.conv_dim, config.embed_dim);
+        }
+
+        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) {
+            auto ln         = std::dynamic_pointer_cast<LayerNorm>(blocks["layer_norm"]);
+            auto projection = std::dynamic_pointer_cast<Linear>(blocks["projection"]);
+            x               = ln->forward(ctx, x);
+            x               = projection->forward(ctx, x);
+            return x;
+        }
+    };
+
+    class Wav2Vec2PositionalConvEmbedding : public UnaryBlock {
+    private:
+        int64_t embed_dim_;
+        static constexpr int groups_      = 16;
+        static constexpr int kernel_size_ = 128;
+        std::string weight_g_name_;
+        std::string weight_v_name_;
+
+        bool fused_ = false;  // weight_norm already folded into conv.weight at conversion
+
+        ggml_tensor* weight(GGMLRunnerContext* ctx) {
+            if (fused_) {
+                // Keep the grouped conv in f32 like the weight_norm path below.
+                return ggml_cast(ctx->ggml_ctx, params["conv.weight"], GGML_TYPE_F32);
+            }
+            auto g       = params[weight_g_name_];
+            auto v       = ggml_cast(ctx->ggml_ctx, params[weight_v_name_], GGML_TYPE_F32);
+            auto squared = ggml_mul(ctx->ggml_ctx, v, v);
+            // PyTorch weight_norm(dim=2) reduces both channel axes, retaining each kernel tap.
+            squared   = ggml_cont(ctx->ggml_ctx, ggml_permute(ctx->ggml_ctx, squared, 2, 0, 1, 3));
+            squared   = ggml_reshape_2d(ctx->ggml_ctx, squared, embed_dim_ / groups_ * embed_dim_, kernel_size_);
+            auto norm = ggml_sqrt(ctx->ggml_ctx, ggml_sum_rows(ctx->ggml_ctx, squared));
+            norm      = ggml_reshape_3d(ctx->ggml_ctx, norm, kernel_size_, 1, 1);
+            return ggml_mul(ctx->ggml_ctx, v, ggml_div(ctx->ggml_ctx, g, norm));
+        }
+
+    public:
+        Wav2Vec2PositionalConvEmbedding(const Wav2Vec2Config& config)
+            : embed_dim_(config.embed_dim) {
+            GGML_ASSERT(embed_dim_ > 0 && embed_dim_ % groups_ == 0);
+        }
+
+        void init_params(ggml_context* ctx, const String2TensorStorage& tensor_storage_map = {}, const std::string prefix = "") override {
+            auto fused = tensor_storage_map.find(prefix + "conv.weight");
+            if (fused != tensor_storage_map.end()) {
+                // GGUF exports (e.g. noxalis/Wan2.2-S2V-14B-GGUF) fold weight_norm into a plain conv.weight.
+                GGML_ASSERT(fused->second.ne[0] == kernel_size_ && fused->second.ne[1] == embed_dim_ / groups_ && fused->second.ne[2] == embed_dim_ && fused->second.ne[3] == 1);
+                fused_                = true;
+                params["conv.weight"] = ggml_new_tensor_3d(ctx, get_type(prefix + "conv.weight", tensor_storage_map, GGML_TYPE_F16),
+                                                           kernel_size_, embed_dim_ / groups_, embed_dim_);
+                if (tensor_storage_map.count(prefix + "conv.bias") > 0) {
+                    params["conv.bias"] = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, embed_dim_);
                 }
+                return;
+            }
+            bool legacy    = tensor_storage_map.count(prefix + "conv.weight_g") > 0;
+            weight_g_name_ = legacy ? "conv.weight_g" : "conv.parametrizations.weight.original0";
+            weight_v_name_ = legacy ? "conv.weight_v" : "conv.parametrizations.weight.original1";
+            auto g         = tensor_storage_map.find(prefix + weight_g_name_);
+            auto v         = tensor_storage_map.find(prefix + weight_v_name_);
+            GGML_ASSERT(g != tensor_storage_map.end() && v != tensor_storage_map.end());
+            GGML_ASSERT(g->second.ne[0] == kernel_size_ && g->second.ne[1] == 1 && g->second.ne[2] == 1 && g->second.ne[3] == 1);
+            GGML_ASSERT(v->second.ne[0] == kernel_size_ && v->second.ne[1] == embed_dim_ / groups_ && v->second.ne[2] == embed_dim_ && v->second.ne[3] == 1);
+
+            params[weight_g_name_] = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kernel_size_, 1, 1);
+            params[weight_v_name_] = ggml_new_tensor_3d(ctx, get_type(prefix + weight_v_name_, tensor_storage_map, GGML_TYPE_F16),
+                                                        kernel_size_, embed_dim_ / groups_, embed_dim_);
+            if (tensor_storage_map.count(prefix + "conv.bias") > 0) {
+                params["conv.bias"] = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, embed_dim_);
+            }
+        }
+
+        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
+            auto w = weight(ctx);
+            auto b = params.count("conv.bias") > 0 ? params["conv.bias"] : nullptr;
+            x      = ggml_cont(ctx->ggml_ctx, ggml_permute(ctx->ggml_ctx, x, 1, 0, 2, 3));
+            x      = ggml_ext_conv_1d(ctx, x, w, b, 1, kernel_size_ / 2, 1, groups_, true);
+            // Apply GELU out of place before cropping to keep graph buffer reuse safe.
+            x = ggml_gelu_erf(ctx->ggml_ctx, x);
+            x = ggml_view_3d(ctx->ggml_ctx, x, x->ne[0] - 1, x->ne[1], x->ne[2], x->nb[1], x->nb[2], 0);
+            return ggml_permute(ctx->ggml_ctx, x, 1, 0, 2, 3);
+        }
+    };
+
+    struct Wav2Vec2FeedForward : public UnaryBlock {
+        Wav2Vec2FeedForward(const Wav2Vec2Config& config) {
+            blocks["intermediate_dense"] = std::make_shared<Linear>(config.embed_dim, config.embed_dim * 4);
+            blocks["output_dense"]       = std::make_shared<Linear>(config.embed_dim * 4, config.embed_dim);
+        }
+
+        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) {
+            auto intermediate_dense = std::dynamic_pointer_cast<Linear>(blocks["intermediate_dense"]);
+            auto output_dense       = std::dynamic_pointer_cast<Linear>(blocks["output_dense"]);
+            x                       = intermediate_dense->forward(ctx, x);
+            x                       = ggml_ext_gelu(ctx, x, true);
+            x                       = output_dense->forward(ctx, x);
+            return x;
+        }
+    };
+
+    struct Wav2Vec2EncoderLayer : public UnaryBlock {
+        bool do_stable_layer_norm;
+
+        Wav2Vec2EncoderLayer(const Wav2Vec2Config& config)
+            : do_stable_layer_norm(config.do_stable_layer_norm) {
+            blocks["attention"]        = std::make_shared<MultiheadAttention>(config.embed_dim, config.num_heads, true, true);
+            blocks["layer_norm"]       = std::make_shared<LayerNorm>(config.embed_dim);
+            blocks["feed_forward"]     = std::make_shared<Wav2Vec2FeedForward>(config);
+            blocks["final_layer_norm"] = std::make_shared<LayerNorm>(config.embed_dim);
+        }
+
+        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) {
+            auto attention        = std::dynamic_pointer_cast<MultiheadAttention>(blocks["attention"]);
+            auto layer_norm       = std::dynamic_pointer_cast<LayerNorm>(blocks["layer_norm"]);
+            auto feed_forward     = std::dynamic_pointer_cast<Wav2Vec2FeedForward>(blocks["feed_forward"]);
+            auto final_layer_norm = std::dynamic_pointer_cast<LayerNorm>(blocks["final_layer_norm"]);
+
+            ggml_tensor* residual = x;
+            if (do_stable_layer_norm) {
+                x = layer_norm->forward(ctx, x);
+                x = attention->forward(ctx, x);
+                x = ggml_add(ctx->ggml_ctx, residual, x);
+                x = ggml_add(ctx->ggml_ctx, x, feed_forward->forward(ctx, final_layer_norm->forward(ctx, x)));
+            } else {
+                x = attention->forward(ctx, x);
+                x = ggml_add(ctx->ggml_ctx, residual, x);
+                x = layer_norm->forward(ctx, x);
+                x = final_layer_norm->forward(ctx, ggml_add(ctx->ggml_ctx, x, feed_forward->forward(ctx, x)));
             }
             return x;
         }
     };
 
-    // HF Wav2Vec2FeatureProjection: LayerNorm(512) -> Linear(512 -> 1024).
-    struct FeatureProjection : public GGMLBlock {
-        FeatureProjection(const Wav2Vec2Config& config) {
-            blocks["layer_norm"] = std::make_shared<LayerNorm>(config.conv_dim, config.layer_norm_eps);
-            blocks["projection"] = std::make_shared<Linear>(config.conv_dim, config.hidden_size, true);
-        }
+    struct Wav2Vec2Encoder : public GGMLBlock {
+        int num_layers;
+        bool do_stable_layer_norm;
 
-        // x: ne [512, T, N] (token layout) -> ne [1024, T, N].
-        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) {
-            auto ln   = std::dynamic_pointer_cast<LayerNorm>(blocks["layer_norm"]);
-            auto proj = std::dynamic_pointer_cast<Linear>(blocks["projection"]);
-            return proj->forward(ctx, ln->forward(ctx, x));
-        }
-    };
-
-    // HF Wav2Vec2PositionalConvEmbedding:
-    //   Conv1d(1024 -> 1024, k=128, s=1, p=64, groups=16), SamePadLayer (even
-    //   kernel: drop the LAST time step), GELU(erf). weight_norm is fused at
-    //   GGUF conversion, so a single kernel tensor at runtime.
-    // ggml has no grouped conv1d: composed as 16 conv branches over 64-channel
-    // slices (torch group g maps input channels [64g, 64(g+1)) to output
-    // channels [64g, 64(g+1))).
-    struct PosConvEmbed : public GGMLBlock {
-        int64_t channels;  // 1024
-        int kernel_size;   // 128
-        int groups;        // 16
-
-        PosConvEmbed(int64_t channels, int kernel_size, int groups)
-            : channels(channels), kernel_size(kernel_size), groups(groups) {}
-
-        void init_params(ggml_context* ctx,
-                         const String2TensorStorage& tensor_storage_map = {},
-                         const std::string prefix                       = "") override {
-            // Fused kernel: torch [1024, 64, 128] -> ne [128, 64, 1024].
-            ggml_type wtype       = get_type(prefix + "conv.weight", tensor_storage_map, GGML_TYPE_F32);
-            params["conv.weight"] = ggml_new_tensor_3d(ctx, wtype, kernel_size, channels / groups, channels);
-            params["conv.bias"]   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, channels);
-        }
-
-        // x: ne [T, 1024, N] (conv layout) -> ne [T, 1024, N].
-        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) {
-            auto w = params["conv.weight"];
-            // Same f32-compute rule as Conv1d::forward: pos_conv is the only source
-            // of positional information (spec §5) and its 8192-long reductions are
-            // the worst case for the stock f16 conv path.
-            if (w->type != GGML_TYPE_F32) {
-                w = ggml_cast(ctx->ggml_ctx, w, GGML_TYPE_F32);
+        Wav2Vec2Encoder(const Wav2Vec2Config& config)
+            : num_layers(config.num_layers), do_stable_layer_norm(config.do_stable_layer_norm) {
+            blocks["pos_conv_embed"] = std::make_shared<Wav2Vec2PositionalConvEmbedding>(config);
+            for (int i = 0; i < config.num_layers; ++i) {
+                blocks["layers." + std::to_string(i)] = std::make_shared<Wav2Vec2EncoderLayer>(config);
             }
-            int64_t T        = x->ne[0];
-            int64_t group_ch = channels / groups;
-            ggml_tensor* out = nullptr;
-            for (int g = 0; g < groups; g++) {
-                auto xg = ggml_ext_slice(ctx->ggml_ctx, x, 1, g * group_ch, (g + 1) * group_ch);
-                auto wg = ggml_ext_slice(ctx->ggml_ctx, w, 2, g * group_ch, (g + 1) * group_ch);
-                auto yg = ggml_ext_conv_1d_f32(ctx->ggml_ctx, wg, xg, 1, kernel_size / 2);
-                out     = (out == nullptr) ? yg : ggml_concat(ctx->ggml_ctx, out, yg, 1);
+            blocks["layer_norm"] = std::make_shared<LayerNorm>(config.embed_dim);
+        }
+
+        // For N == 1, all_layers stacks pre-layer states and the final state as [embed_dim, L, num_layers + 1].
+        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor** all_layers = nullptr) {
+            auto pos_conv_embed = std::dynamic_pointer_cast<Wav2Vec2PositionalConvEmbedding>(blocks["pos_conv_embed"]);
+            auto layer_norm     = std::dynamic_pointer_cast<LayerNorm>(blocks["layer_norm"]);
+
+            std::vector<ggml_tensor*> collected;
+            if (all_layers != nullptr) {
+                collected.reserve(num_layers + 1);
             }
-            // SamePad: even kernel + p=64 yields T+1 frames, drop the last one.
-            out    = ggml_ext_slice(ctx->ggml_ctx, out, 0, 0, T);
-            auto b = ggml_reshape_3d(ctx->ggml_ctx, params["conv.bias"], 1, channels, 1);
-            out    = ggml_add(ctx->ggml_ctx, out, b);
-            return ggml_gelu_erf(ctx->ggml_ctx, out);
+
+            x = ggml_add(ctx->ggml_ctx, x, pos_conv_embed->forward(ctx, x));
+            if (!do_stable_layer_norm) {
+                x = layer_norm->forward(ctx, x);
+            }
+            for (int i = 0; i < num_layers; ++i) {
+                if (all_layers != nullptr) {
+                    collected.push_back(x);
+                }
+                auto layer = std::dynamic_pointer_cast<Wav2Vec2EncoderLayer>(blocks["layers." + std::to_string(i)]);
+                x          = layer->forward(ctx, x);
+            }
+            if (do_stable_layer_norm) {
+                x = layer_norm->forward(ctx, x);
+            }
+            if (all_layers != nullptr) {
+                collected.push_back(x);
+                ggml_tensor* stack = collected[0];
+                for (size_t i = 1; i < collected.size(); ++i) {
+                    stack = ggml_concat(ctx->ggml_ctx, stack, collected[i], 2);
+                }
+                *all_layers = stack;
+            }
+            return x;
         }
     };
 
-    // One pre-LN transformer block (HF Wav2Vec2EncoderLayerStableLayerNorm):
-    //   h = h + Attention( LN_1(h) )     "layer_norm"
-    //   h = h + FFN( LN_2(h) )           "final_layer_norm"
-    // Bidirectional MHA, 16 heads x 64, q/k/v/out with bias, no RoPE, no mask.
-    struct EncoderLayer : public GGMLBlock {
-        EncoderLayer(const Wav2Vec2Config& config) {
-            blocks["attention"]                       = std::make_shared<MultiheadAttention>(config.hidden_size,
-                                                                                             config.num_attention_heads,
-                                                                                             true,   // qkv_proj_bias
-                                                                                             true);  // out_proj_bias
-            blocks["layer_norm"]                      = std::make_shared<LayerNorm>(config.hidden_size, config.layer_norm_eps);
-            blocks["final_layer_norm"]                = std::make_shared<LayerNorm>(config.hidden_size, config.layer_norm_eps);
-            blocks["feed_forward.intermediate_dense"] = std::make_shared<Linear>(config.hidden_size, config.intermediate_size, true);
-            blocks["feed_forward.output_dense"]       = std::make_shared<Linear>(config.intermediate_size, config.hidden_size, true);
-        }
-
-        // x: ne [1024, T, N] -> ne [1024, T, N].
-        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) {
-            auto attn    = std::dynamic_pointer_cast<MultiheadAttention>(blocks["attention"]);
-            auto ln1     = std::dynamic_pointer_cast<LayerNorm>(blocks["layer_norm"]);
-            auto ln2     = std::dynamic_pointer_cast<LayerNorm>(blocks["final_layer_norm"]);
-            auto ffn_up  = std::dynamic_pointer_cast<Linear>(blocks["feed_forward.intermediate_dense"]);
-            auto ffn_out = std::dynamic_pointer_cast<Linear>(blocks["feed_forward.output_dense"]);
-
-            auto residual = x;
-            x             = ln1->forward(ctx, x);
-            x             = attn->forward(ctx, x, nullptr);
-            x             = ggml_add(ctx->ggml_ctx, x, residual);
-
-            residual = x;
-            auto h   = ln2->forward(ctx, x);
-            h        = ffn_up->forward(ctx, h);
-            h        = ggml_gelu_erf(ctx->ggml_ctx, h);
-            h        = ffn_out->forward(ctx, h);
-            return ggml_add(ctx->ggml_ctx, h, residual);
-        }
-    };
-
-    // Full model (~315.4 M params). Head tensors of the source checkpoint
-    // (quantizer.*, project_q.*, project_hid.*, masked_spec_embed, lm_head.*)
-    // are excluded at GGUF conversion.
     struct Wav2Vec2Model : public GGMLBlock {
         Wav2Vec2Config config;
 
-        Wav2Vec2Model(const Wav2Vec2Config& config = {})
-            : config(config) {
-            blocks["feature_extractor"]      = std::make_shared<FeatureExtractor>(config);
-            blocks["feature_projection"]     = std::make_shared<FeatureProjection>(config);
-            blocks["encoder.pos_conv_embed"] = std::make_shared<PosConvEmbed>(config.hidden_size,
-                                                                              config.pos_conv_kernel,
-                                                                              config.pos_conv_groups);
-            for (int i = 0; i < config.num_hidden_layers; i++) {
-                blocks["encoder.layers." + std::to_string(i)] = std::make_shared<EncoderLayer>(config);
-            }
-            // Final LN, unique to do_stable_layer_norm=true.
-            blocks["encoder.layer_norm"] = std::make_shared<LayerNorm>(config.hidden_size, config.layer_norm_eps);
+        Wav2Vec2Model() = default;
+        Wav2Vec2Model(const Wav2Vec2Config& config_)
+            : config(config_) {
+            blocks["feature_extractor"]  = std::make_shared<Wav2Vec2FeatureEncoder>(config);
+            blocks["feature_projection"] = std::make_shared<Wav2Vec2FeatureProjection>(config);
+            blocks["encoder"]            = std::make_shared<Wav2Vec2Encoder>(config);
         }
 
-        // waveform: ne [T_samples, 1, N].
-        // Returns the 25 hidden states the S2V DiT consumes, each ne [1024, T, N],
-        // matching transformers' output_hidden_states convention for the
-        // stable-layer-norm encoder:
-        //   [0]     post-pos_conv embedding (input of block 0)
-        //   [1..23] outputs of encoder blocks 0..22
-        //   [24]    final LayerNorm applied to the output of block 23
-        std::vector<ggml_tensor*> forward_hidden_states(GGMLRunnerContext* ctx,
-                                                        ggml_tensor* waveform,
-                                                        const ObserverCallback& observer = nullptr) {
-            auto extractor  = std::dynamic_pointer_cast<FeatureExtractor>(blocks["feature_extractor"]);
-            auto projection = std::dynamic_pointer_cast<FeatureProjection>(blocks["feature_projection"]);
-            auto pos_conv   = std::dynamic_pointer_cast<PosConvEmbed>(blocks["encoder.pos_conv_embed"]);
-            auto final_ln   = std::dynamic_pointer_cast<LayerNorm>(blocks["encoder.layer_norm"]);
+        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor** all_layers = nullptr) {
+            auto feature_extractor  = std::dynamic_pointer_cast<Wav2Vec2FeatureEncoder>(blocks["feature_extractor"]);
+            auto feature_projection = std::dynamic_pointer_cast<Wav2Vec2FeatureProjection>(blocks["feature_projection"]);
+            auto encoder            = std::dynamic_pointer_cast<Wav2Vec2Encoder>(blocks["encoder"]);
 
-            auto observe = [&](const std::string& name, ggml_tensor* t) {
-                if (observer) {
-                    observer(name, t);
-                }
-            };
-            auto hidden_state_name = [](int i) {
-                char buf[32];
-                snprintf(buf, sizeof(buf), "hidden_state_%02d", i);
-                return std::string(buf);
-            };
-
-            auto x = extractor->forward(ctx, waveform, observer);                               // [T, 512, N]
-            x      = ggml_ext_cont(ctx->ggml_ctx, ggml_permute(ctx->ggml_ctx, x, 1, 0, 2, 3));  // [512, T, N]
-            x      = projection->forward(ctx, x);                                               // [1024, T, N]
-            observe("feature_projection", x);
-
-            auto pos_in  = ggml_ext_cont(ctx->ggml_ctx, ggml_permute(ctx->ggml_ctx, x, 1, 0, 2, 3));  // [T, 1024, N]
-            auto pos_out = pos_conv->forward(ctx, pos_in);                                            // [T, 1024, N]
-            pos_out      = ggml_ext_cont(ctx->ggml_ctx, ggml_permute(ctx->ggml_ctx, pos_out, 1, 0, 2, 3));
-            auto h       = ggml_add(ctx->ggml_ctx, x, pos_out);  // [1024, T, N]
-            observe(hidden_state_name(0), h);
-
-            std::vector<ggml_tensor*> hidden_states;
-            hidden_states.reserve(Wav2Vec2Config::num_hidden_states);
-            hidden_states.push_back(h);
-            for (int i = 0; i < config.num_hidden_layers; i++) {
-                auto layer = std::dynamic_pointer_cast<EncoderLayer>(blocks["encoder.layers." + std::to_string(i)]);
-                h          = layer->forward(ctx, h);
-                if (i < config.num_hidden_layers - 1) {
-                    observe(hidden_state_name(i + 1), h);
-                    hidden_states.push_back(h);
-                }
-            }
-            h = final_ln->forward(ctx, h);
-            observe(hidden_state_name(config.num_hidden_layers), h);
-            hidden_states.push_back(h);
-            return hidden_states;
+            x = feature_extractor->forward(ctx, x);
+            x = feature_projection->forward(ctx, x);
+            x = encoder->forward(ctx, x, all_layers);
+            return x;
         }
     };
 
-    struct Wav2Vec2Runner : public GGMLRunner {
+    class Wav2Vec2ModelRunner : public GGMLRunner {
+    private:
         Wav2Vec2Config config;
+
+    public:
         Wav2Vec2Model model;
         std::string weight_prefix;
 
-        // Control points of the last encode(..., capture=true). Graph tensors
-        // stay readable until the next compute or release_control_points().
-        std::vector<std::pair<std::string, ggml_tensor*>> control_points;
-
-        Wav2Vec2Runner(ggml_backend_t backend,
-                       const String2TensorStorage& tensor_storage_map,
-                       const std::string& prefix                           = "audio_encoders.wav2vec2",
-                       std::shared_ptr<RunnerWeightManager> weight_manager = nullptr)
+        Wav2Vec2ModelRunner(ggml_backend_t backend,
+                            const String2TensorStorage& tensor_storage_map      = {},
+                            const std::string prefix                            = "wav2vec2.",
+                            std::shared_ptr<RunnerWeightManager> weight_manager = nullptr)
             : GGMLRunner(backend, weight_manager),
+              config(Wav2Vec2Config::detect_from_weights(tensor_storage_map, prefix)),
+              model(config),
               weight_prefix(prefix) {
-            model.init(params_ctx, tensor_storage_map, prefix);
-        }
-
-        void get_param_tensors(std::map<std::string, ggml_tensor*>& tensors) {
-            model.get_param_tensors(tensors, weight_prefix);
-        }
-
-        size_t get_params_mem_size() {
-            return model.get_params_mem_size();
+            // GGMLBlock appends its own separator; loader prefixes already include one.
+            std::string block_prefix = weight_prefix;
+            if (!block_prefix.empty() && block_prefix.back() == '.') {
+                block_prefix.pop_back();
+            }
+            model.init(params_ctx, tensor_storage_map, block_prefix);
+            LOG_INFO("%s", get_desc().c_str());
         }
 
         std::string get_desc() override {
             return "wav2vec2";
         }
 
-        // Fixed input contract: 16 kHz mono, per-utterance normalized
-        // (zero mean, unit variance, f32) app-side before this runner.
-        int input_sample_rate() const {
-            return 16000;
+        void get_param_tensors(std::map<std::string, ggml_tensor*>& tensors) {
+            std::string block_prefix = weight_prefix;
+            if (!block_prefix.empty() && block_prefix.back() == '.') {
+                block_prefix.pop_back();
+            }
+            model.get_param_tensors(tensors, block_prefix);
         }
 
-        // waveform: sd::Tensor shape {T_samples} (normalized f32 mono).
-        // Returns the stacked hidden states, sd::Tensor shape {1024, T_frames, 25}.
-        // With capture_control_points, every verification control point is
-        // snapshotted and kept readable via get_control_point().
-        sd::Tensor<float> encode(int n_threads,
-                                 const sd::Tensor<float>& waveform,
-                                 bool capture_control_points = false) {
-            control_points.clear();
-            if (waveform.numel() < config.min_input_samples()) {
-                LOG_ERROR("wav2vec2 input too short: %lld samples, need >= %lld (%.0f ms at 16 kHz)",
-                          (long long)waveform.numel(),
-                          (long long)config.min_input_samples(),
-                          1000.0 * config.min_input_samples() / input_sample_rate());
-                return {};
+        ggml_cgraph* build_graph(const sd::Tensor<float>& waveform_tensor) {
+            ggml_cgraph* gf         = ggml_new_graph(compute_ctx);
+            ggml_tensor* waveform   = make_input(waveform_tensor);
+            auto runner_ctx         = get_context();
+            ggml_tensor* all_layers = nullptr;
+            model.forward(&runner_ctx, waveform, &all_layers);
+            GGML_ASSERT(all_layers != nullptr);
+            ggml_build_forward_expand(gf, all_layers);
+            return gf;
+        }
+
+        sd::Tensor<float> compute(const int n_threads, const std::vector<float>& mono_waveform) {
+            GGML_ASSERT(!mono_waveform.empty());
+            const int64_t num_samples = (int64_t)mono_waveform.size();
+            sd::Tensor<float> waveform({num_samples, 1, 1});
+            std::copy(mono_waveform.begin(), mono_waveform.end(), waveform.data());
+            if (config.do_normalize) {
+                normalize(waveform.data(), num_samples);
             }
+
             auto get_graph = [&]() -> ggml_cgraph* {
-                auto runner_ctx = get_context();
-                auto input      = make_input(waveform);  // ne [T, 1, 1]
-
-                ObserverCallback observer = nullptr;
-                if (capture_control_points) {
-                    observer = [this, &runner_ctx](const std::string& name, ggml_tensor* t) {
-                        // Snapshot into an output-flagged copy so the graph
-                        // allocator cannot reuse its memory.
-                        auto snapshot = ggml_cpy(runner_ctx.ggml_ctx, t, ggml_dup_tensor(runner_ctx.ggml_ctx, t));
-                        ggml_set_output(snapshot);
-                        control_points.push_back({name, snapshot});
-                    };
-                }
-
-                auto states = model.forward_hidden_states(&runner_ctx, input, observer);
-
-                ggml_tensor* stacked = states[0];
-                for (size_t i = 1; i < states.size(); i++) {
-                    stacked = ggml_concat(runner_ctx.ggml_ctx, stacked, states[i], 2);
-                }
-
-                auto graph = new_graph_custom(WAV2VEC2_GRAPH_SIZE);
-                for (auto& cp : control_points) {
-                    ggml_build_forward_expand(graph, cp.second);
-                }
-                ggml_build_forward_expand(graph, stacked);
-                return graph;
+                return build_graph(waveform);
             };
-            bool keep = capture_control_points;
-            return take_or_empty(GGMLRunner::compute<float>(get_graph, n_threads, !keep, !keep, !keep));
+            return take_or_empty(GGMLRunner::compute(get_graph, n_threads, true));
         }
 
-        sd::Tensor<float> get_control_point(const std::string& name) {
-            for (auto& cp : control_points) {
-                if (cp.first == name) {
-                    return sd::make_sd_tensor_from_ggml<float>(cp.second);
-                }
+    private:
+        static void normalize(float* x, int64_t n) {
+            double mean = 0.0;
+            for (int64_t i = 0; i < n; ++i) {
+                mean += x[i];
             }
-            return {};
-        }
-
-        void release_control_points() {
-            control_points.clear();
-            runner_done();
+            mean /= n;
+            double var = 0.0;
+            for (int64_t i = 0; i < n; ++i) {
+                const double d = x[i] - mean;
+                var += d * d;
+            }
+            var /= n;
+            const float scale = (float)(1.0 / std::sqrt(var + 1e-7));
+            for (int64_t i = 0; i < n; ++i) {
+                x[i] = (float)((x[i] - mean) * scale);
+            }
         }
     };
 
