@@ -205,7 +205,8 @@ namespace sd::dgl::models {
                 }
                 break;
             case ModelComponent::AudioEncoder:
-                if (!has_prefix("wav2vec2.")) {
+                // "audio_encoders.wav2vec2." is renamed to "wav2vec2." by convert_tensor_name.
+                if (!has_prefix("wav2vec2.") && !has_prefix("audio_encoders.wav2vec2.")) {
                     prefix = "wav2vec2.";
                 }
                 if (family == VERSION_COUNT) {

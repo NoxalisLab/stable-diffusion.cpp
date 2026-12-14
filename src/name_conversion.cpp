@@ -1856,6 +1856,8 @@ std::string convert_tensor_name(std::string name, SDVersion version) {
         {"te1.", "cond_stage_model.transformer."},
         {"te3.", "text_encoders.t5xxl.transformer."},
         {"clip_vision.", "cond_stage_model.transformer."},
+        // wav2vec2 GGUF exports that keep the ComfyUI-style component prefix
+        {"audio_encoders.wav2vec2.", "wav2vec2."},
     };
 
     if (sd_version_is_flux(version)) {

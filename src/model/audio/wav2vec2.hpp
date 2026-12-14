@@ -158,7 +158,13 @@ namespace Wav2Vec2 {
         std::string weight_g_name_;
         std::string weight_v_name_;
 
+        bool fused_ = false;  // weight_norm already folded into conv.weight at conversion
+
         ggml_tensor* weight(GGMLRunnerContext* ctx) {
+            if (fused_) {
+                // Keep the grouped conv in f32 like the weight_norm path below.
+                return ggml_cast(ctx->ggml_ctx, params["conv.weight"], GGML_TYPE_F32);
+            }
             auto g       = params[weight_g_name_];
             auto v       = ggml_cast(ctx->ggml_ctx, params[weight_v_name_], GGML_TYPE_F32);
             auto squared = ggml_mul(ctx->ggml_ctx, v, v);
@@ -177,6 +183,18 @@ namespace Wav2Vec2 {
         }
 
         void init_params(ggml_context* ctx, const String2TensorStorage& tensor_storage_map = {}, const std::string prefix = "") override {
+            auto fused = tensor_storage_map.find(prefix + "conv.weight");
+            if (fused != tensor_storage_map.end()) {
+                // GGUF exports (e.g. noxalis/Wan2.2-S2V-14B-GGUF) fold weight_norm into a plain conv.weight.
+                GGML_ASSERT(fused->second.ne[0] == kernel_size_ && fused->second.ne[1] == embed_dim_ / groups_ && fused->second.ne[2] == embed_dim_ && fused->second.ne[3] == 1);
+                fused_                = true;
+                params["conv.weight"] = ggml_new_tensor_3d(ctx, get_type(prefix + "conv.weight", tensor_storage_map, GGML_TYPE_F16),
+                                                           kernel_size_, embed_dim_ / groups_, embed_dim_);
+                if (tensor_storage_map.count(prefix + "conv.bias") > 0) {
+                    params["conv.bias"] = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, embed_dim_);
+                }
+                return;
+            }
             bool legacy    = tensor_storage_map.count(prefix + "conv.weight_g") > 0;
             weight_g_name_ = legacy ? "conv.weight_g" : "conv.parametrizations.weight.original0";
             weight_v_name_ = legacy ? "conv.weight_v" : "conv.parametrizations.weight.original1";
