@@ -386,6 +386,30 @@ if (NOT SD_USE_SYSTEM_GGML)
 endif()
 
 # deps
+# The vendored ggml still computes the Metal cpy-kernel flat element index in
+# int32 (kernel_cpy_t_t, kernel_cpy_f32_q, kernel_cpy_q_f32), which overflows
+# for tensors above 2^31 elements (e.g. the [7500,7500,40] Wan2.2-S2V attention
+# scores at 480x832) and corrupts neighbouring buffers. Upstream ggml already
+# fixed the mul_mm/mul_mm_id batch offsets; the remaining cpy fix is carried as
+# a patch and applied idempotently at configure time.
+option(SD_GGML_METAL_64BIT_PATCH "sd: apply patches/ggml-metal-64bit-offsets.patch to the vendored ggml" ON)
+set(SD_GGML_METAL_PATCH "${CMAKE_CURRENT_SOURCE_DIR}/patches/ggml-metal-64bit-offsets.patch")
+if (NOT SD_USE_SYSTEM_GGML AND SD_GGML_METAL_64BIT_PATCH AND EXISTS "${SD_GGML_SOURCE_DIR}/.git")
+    execute_process(
+        COMMAND git -C "${SD_GGML_SOURCE_DIR}" apply --ignore-whitespace --reverse --check "${SD_GGML_METAL_PATCH}"
+        RESULT_VARIABLE SD_GGML_PATCH_APPLIED
+        OUTPUT_QUIET ERROR_QUIET)
+    if (NOT SD_GGML_PATCH_APPLIED EQUAL 0)
+        execute_process(
+            COMMAND git -C "${SD_GGML_SOURCE_DIR}" apply --ignore-whitespace "${SD_GGML_METAL_PATCH}"
+            RESULT_VARIABLE SD_GGML_PATCH_RESULT)
+        if (NOT SD_GGML_PATCH_RESULT EQUAL 0)
+            message(FATAL_ERROR "failed to apply ${SD_GGML_METAL_PATCH} to ${SD_GGML_SOURCE_DIR}")
+        endif()
+        message(STATUS "applied patches/ggml-metal-64bit-offsets.patch to ggml")
+    endif()
+endif()
+
 include(cmake/ggml.cmake)
 
 add_subdirectory(thirdparty)
