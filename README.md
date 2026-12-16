@@ -10,6 +10,22 @@
 
 Diffusion model(SD,Flux,Wan,...) inference in pure C/C++
 
+> [!note] Noxalis Lab fork
+> This fork extends upstream's **Wan2.2-S2V-14B** (speech-to-video) support:
+> - **Long audio**: the reference pipeline's autoregressive multi-segment loop
+>   (FramePack motion tokens, rolling 73-frame motion buffer re-encoded through
+>   the VAE, per-segment sampling, full driving audio in the output), e.g. a 7 s
+>   clip with `--video-frames 17` gives 7 segments / 116 frames.
+> - **GGUF weights**: [noxalis/Wan2.2-S2V-14B-GGUF](https://huggingface.co/noxalis/Wan2.2-S2V-14B-GGUF),
+>   including a GGUF export of the `wav2vec2-large-xlsr-53` audio encoder
+>   (see [docs/models/wan.md](./docs/models/wan.md)).
+> - **Metal**: tensors above 2^31 elements (the S2V attention scores at 480x832)
+>   overflowed int32 offsets in the ggml-metal cpy kernels; fixed by
+>   `patches/ggml-metal-64bit-offsets.patch`, applied to the pinned ggml submodule
+>   at configure time (`SD_GGML_METAL_64BIT_PATCH`, ON by default).
+>
+> Base: upstream master-1245 (d91ba2a, 2026-12-14), additive only.
+
 ***Note that this project is under active development. \
 API and command-line option may change frequently.***
 
