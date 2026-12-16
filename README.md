@@ -24,7 +24,7 @@ Diffusion model(SD,Flux,Wan,...) inference in pure C/C++
 >   `patches/ggml-metal-64bit-offsets.patch`, applied to the pinned ggml submodule
 >   at configure time (`SD_GGML_METAL_64BIT_PATCH`, ON by default).
 >
-> Base: upstream master-1245 (d91ba2a, 2026-12-14), additive only.
+> Base: upstream master (c48ce01, 2026-12-16), additive only.
 
 ***Note that this project is under active development. \
 API and command-line option may change frequently.***
